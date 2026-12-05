@@ -1,0 +1,5 @@
+{
+  "domain": "{{org_slug}}",
+  "row": "| `projects/{{org_slug}}/` | {{org_name}} {{org_role}} work. Read its README first: confidentiality rules apply. |",
+  "privacy": "- **{{org_name}}** information is the company's property. Follow `projects/{{org_slug}}/README.md` exactly."
+}

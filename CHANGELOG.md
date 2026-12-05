@@ -6,7 +6,10 @@ names, script CLIs) may still shift between minor versions.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+- `profiles/solo/`: a ready-made starting point for one person on one Mac (one cross-assistant `AGENTS.md`, plain-English playbooks, skills for both assistants, markdown task list, idempotent Mac installer, privacy check). Optional packs: real-estate, personal-admin, learning, confidential-org.
+- `init/render-profile.py`: renders a profile plus intake answers into a new workspace; unknown tokens fail loudly.
+- `init/test-render.py` and a CI step: every profile renders cleanly from its example answers and passes its own privacy check.
 
 ## [0.2.0]: 2026-10-13
 

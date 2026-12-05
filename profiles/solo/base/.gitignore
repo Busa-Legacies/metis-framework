@@ -1,0 +1,7 @@
+.DS_Store
+projects/*/local-only/
+*.local.*
+.env
+.env.*
+__pycache__/
+node_modules/

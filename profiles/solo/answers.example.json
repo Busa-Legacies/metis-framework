@@ -1,0 +1,29 @@
+{
+  "full_name": "Sam Rivera",
+  "first_name": "Sam",
+  "pronouns": "she",
+  "repo": "sam-os",
+  "owner": "example-org",
+  "admin": "Alex",
+  "relation": "",
+  "machine_id": "sam-mac",
+  "roles": [
+    "Operations director, Example Manufacturing.",
+    "Owns two rental properties."
+  ],
+  "uses": "rental properties, personal admin, work, and learning the AI tools.",
+  "boundary_line": "Other assistants may share lessons with it, but none of them gives orders here.",
+  "packs": [
+    "real-estate",
+    "personal-admin",
+    "learning",
+    "confidential-org"
+  ],
+  "confidential_org": {
+    "slug": "example-mfg",
+    "name": "Example Manufacturing",
+    "short": "Example",
+    "role": "Operations",
+    "secrets": "processes, product designs, formulas, pricing models"
+  }
+}
