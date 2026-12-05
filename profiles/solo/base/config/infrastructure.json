@@ -1,0 +1,11 @@
+{
+  "_comment": "Single-machine config for {{first_name}}'s workspace. Read by metis-core scripts; no fleet, no local model lanes.",
+  "org": { "name": "{{full_name}}", "repoName": "{{repo}}", "home": "${METIS_HOME}" },
+  "machines": [
+    { "id": "{{machine_id}}", "role": "primary", "user": "<<set by setup/bootstrap.sh>>", "tailscaleIp": "", "modelHost": false, "agents": ["codex", "claude"] }
+  ],
+  "agents": { "all": ["codex", "claude"], "dispatchable": [], "dispatchableMachines": ["{{machine_id}}"] },
+  "model": { "primary": "default", "execution": "default" },
+  "domains": { "list": {{domains_json}} },
+  "notifications": { "statusChannel": "", "alertChannel": "" }
+}

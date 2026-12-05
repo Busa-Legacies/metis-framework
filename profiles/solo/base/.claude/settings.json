@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit(metis-core/**)",
+      "Write(metis-core/**)",
+      "Bash(git push --force*)",
+      "Bash(rm -rf*)"
+    ]
+  }
+}
