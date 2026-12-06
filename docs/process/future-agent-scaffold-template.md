@@ -1,3 +1,19 @@
+---
+title: Future Agent Scaffold Template
+type: process
+tags: [process, agents]
+related:
+- docs/process/agent-operating-loop.md
+- docs/process/agent-operational-doctrine-shared.md
+- docs/process/<<MACHINE_2_ID>>-execution-evidence-gate.md
+- docs/process/<<MACHINE_2_ID>>-memory-architecture-v2.md
+- docs/process/<<MACHINE_2_ID>>-recall-protocol.md
+- docs/process/<<MACHINE_2_ID>>-session-continuity-and-rollover.md
+- docs/process/<<MACHINE_2_ID>>-task-lifecycle-protocol.md
+- docs/process/<<MACHINE_2_ID>>-timeout-and-blocked-state-policy.md
+- docs/process/task-state-contract.md
+code: []
+---
 # Future Agent Scaffold Template
 
 Purpose:

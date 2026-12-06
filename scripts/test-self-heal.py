@@ -57,6 +57,38 @@ for c in cmds:
     if not callable(c):
         fails.append(f"command-check not callable: {c!r}")
 
+# 5b. pace-dispatch-stalls (#5905): missing log OK, clean window OK, a stalled worker NEEDS_HUMAN
+import datetime as _dt, json as _json, tempfile as _tf2
+_orig_gov = sh.PACE_GOV_LOG
+try:
+    sh.PACE_GOV_LOG = os.path.join(_tf2.gettempdir(), "no-such-governor-log.jsonl")
+    r = sh.check_pace_dispatch_stalls(False)
+    if r.get("status") != sh.OK:
+        fails.append(f"pace-dispatch-stalls: missing log not OK → {r}")
+    _now = _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    _old = (_dt.datetime.now().astimezone() - _dt.timedelta(days=9)).isoformat(timespec="seconds")
+    with _tf2.NamedTemporaryFile("w", suffix=".jsonl", delete=False) as _g:
+        _g.write(_json.dumps({"ts": _old, "dispatched": [{"task": "ancient", "status": "stalled", "ack": True}]}) + "\n")
+        _g.write(_json.dumps({"ts": _now, "dispatched": [
+            {"task": "pre-ack record", "status": "dispatched", "rc": 0},
+            {"task": "good", "taskId": "#7", "status": "dispatched", "rc": 0, "ack": True, "num_turns": 20}]}) + "\n")
+        _glog = _g.name
+    sh.PACE_GOV_LOG = _glog
+    r = sh.check_pace_dispatch_stalls(False)
+    if r.get("status") != sh.OK or "stalled 0" not in r.get("detail", "") or "ack 100%" not in r.get("detail", ""):
+        fails.append(f"pace-dispatch-stalls: clean window (old stall outside 7d) not OK with metric → {r}")
+    with open(_glog, "a") as _g:
+        _g.write(_json.dumps({"ts": _now, "dispatched": [
+            {"task": "void", "taskId": "#9", "status": "stalled", "rc": 0, "ack": True, "num_turns": 1,
+             "stateAfter": "in_progress", "commits": 0, "uncommitted": 0, "report": "no response requested"}]}) + "\n")
+    r = sh.check_pace_dispatch_stalls(False)
+    if r.get("status") != sh.NEEDS_HUMAN or "stalled 1" not in r.get("detail", ""):
+        fails.append(f"pace-dispatch-stalls: a stalled worker not NEEDS_HUMAN with stalled=1 → {r}")
+    if not any("#9" in a and "no response requested" in a for a in r.get("actions", [])):
+        fails.append(f"pace-dispatch-stalls: finding does not name the stalled task + worker report → {r.get('actions')}")
+finally:
+    sh.PACE_GOV_LOG = _orig_gov
+
 # 5. memory-index-pressure (#757 interim guard): size branches behave, not just shape
 import tempfile as _tf
 _orig_idx = sh.MEMORY_INDEX
@@ -115,7 +147,7 @@ if sys.platform == "darwin":
         if "Foo" not in r.get("detail", ""):
             fails.append("memory-pressure: starved finding omits the top RSS consumers")
         if r.get("escalation") != sh.AGENT:
-            fails.append("memory-pressure: pressure finding must be agent-tier (worklist, not Ant ping)")
+            fails.append("memory-pressure: pressure finding must be agent-tier (worklist, not the owner ping)")
     finally:
         sh.sh = _orig_mem_sh
 else:
@@ -377,6 +409,7 @@ _LIST = """PID\tStatus\tLabel
 -\t255\tant.keepalive-tunnel
 -\t-9\tant.reaped-by-signal
 -\t0\tant.healthy
+-\t78\tant.zz-foreign-stray-fixture
 -\t1\tcom.apple.Siri.agent
 """
 
@@ -397,7 +430,10 @@ if r.get("status") != sh.NEEDS_HUMAN:
     fails.append(f"launchd-job-failing: a job exiting 78 was not reported ({r.get('status')})")
 if "ant.notion-tag-intake-v2" not in d:
     fails.append("launchd-job-failing: the positive-exit job is missing from the detail")
-if "not declared here" not in d:
+# ant.notion-tag-intake-v2 ships in scripts/launchagents, so it counts as declared; the
+# fixture-only label has no repo plist and no roster entry, so it must be the one marked.
+if "ant.zz-foreign-stray-fixture exit=78 [not in repo or roster]" not in d \
+        or "ant.notion-tag-intake-v2 exit=78 [" in d:
     fails.append("launchd-job-failing: an undeclared stray was not labelled as one — that "
                  "distinction is the whole diagnosis (another host's plist installed here)")
 if "ant.keepalive-tunnel" in d:
@@ -420,16 +456,16 @@ if "ant.keepalive-tunnel" not in _run_jobfail(set()).get("detail", ""):
 # Every exclusion below was measured on the live board first. queued-with-a-blocker (52
 # rows) and needs_verification-with-a-blocker (11 rows) are normal state, and including
 # either would have made them the bulk of the output. The blocker prefix test matters
-# too: the board holds "none — awaiting Ant", which a != "none" comparison reports as
+# too: the board holds "none — awaiting the owner", which a != "none" comparison reports as
 # blocked (18 false findings before it was tightened).
 _BOARD = {"tasks": [
     {"taskId": "#1", "state": "done",     "title": "alpha", "nextAction": "keep going"},
     {"taskId": "#2", "state": "dropped",  "title": "beta",  "nextAction": "none"},
-    {"taskId": "#3", "state": "queued",   "title": "gamma", "blockerOrNone": "needs Ant"},
+    {"taskId": "#3", "state": "queued",   "title": "gamma", "blockerOrNone": "needs the owner"},
     {"taskId": "#4", "state": "needs_verification", "title": "delta",
      "blockerOrNone": "awaiting a human browser session"},
     {"taskId": "#5", "state": "in_progress", "title": "epsilon",
-     "blockerOrNone": "none — awaiting Ant"},
+     "blockerOrNone": "none — awaiting the owner"},
     {"taskId": "#6", "state": "blocked",  "title": "zeta",  "blockerOrNone": "none"},
     {"taskId": "#7", "state": "queued",   "title": "dupe"},
     {"taskId": "#8", "state": "queued",   "title": "Dupe"},
@@ -469,13 +505,13 @@ if "1 titles appear on more than one live row" not in d:
 if "1 blocked row(s) name no blocker" not in d:
     fails.append(f"state-surface: expected #6 (blocked, blockerOrNone 'none'), got: {d}")
 if "in_progress rows carry a blocker" in d:
-    fails.append("state-surface: #5's blocker reads 'none — awaiting Ant' and was counted as "
+    fails.append("state-surface: #5's blocker reads 'none — awaiting the owner' and was counted as "
                  "a real blocker — the prefix test is what stops 18 false findings")
 
 # A board with none of the four must come back OK, or the check is unconditional noise.
 _CLEAN = {"tasks": [
     {"taskId": "#1", "state": "done", "title": "alpha", "nextAction": "none"},
-    {"taskId": "#3", "state": "queued", "title": "gamma", "blockerOrNone": "needs Ant"},
+    {"taskId": "#3", "state": "queued", "title": "gamma", "blockerOrNone": "needs the owner"},
     {"taskId": "#4", "state": "needs_verification", "title": "delta",
      "blockerOrNone": "awaiting a human browser session"},
     {"taskId": "#5", "state": "done", "title": "gamma", "nextAction": "none"},

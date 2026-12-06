@@ -3,6 +3,9 @@ name: Free Work
 slug: free-work
 version: 1.0.0
 description: "Show what work is open and unclaimed for THIS machine right now — browse without claiming. Use /next to claim atomically."
+effort: low
+triggers: ["whats free", "what's free", "what can i work on", "what should i work on", "free work", "open work"]
+phase: 0
 ---
 
 ## Steps
@@ -27,7 +30,7 @@ Pickup is **project-oriented** (#181): the default view is a ranked **project bo
 
 5. If WIP shows this session already holds a live lease, surface that first — finish or release it before claiming more.
 
-6. Ask which project/task to pick up, or proceed if Ant already named one.
+6. Ask which project/task to pick up, or proceed if the owner already named one.
 
 ## Notes
 - Machine identity resolves from the declared topology (`config/infrastructure.json` via `infra_config.detect_machine()` — host signals matched against declared ids, e.g. → `<<MACHINE_1_ID>>`). Override: `--machine <name>` or `FREE_WORK_MACHINE=<name>`.

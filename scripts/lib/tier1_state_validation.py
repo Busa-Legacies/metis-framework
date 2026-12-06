@@ -21,6 +21,7 @@ from tier1_state_constants import (  # noqa: E402
     REQUIRED_RICH_FIELDS,
     RICH_REQUIRED_STATES,
     TASK_MUTABLE_FIELDS,
+    VALID_DESK_MACHINES,
     VALID_DONEWHEN_TYPES,
     VALID_NEEDS_YOU_KINDS,
     VALID_NEEDS_YOU_KIND_SOURCES,
@@ -62,6 +63,7 @@ def validate_task_shape(task_id: str, task: dict, require_rich: bool = True):
     validate_wake(task_id, task)
     validate_dates(task_id, task)
     validate_decision(task_id, task)
+    validate_desk_step(task_id, task)
     needs_you_kind = task.get("needsYouKind")
     if needs_you_kind is not None and needs_you_kind not in VALID_NEEDS_YOU_KINDS:
         raise ValueError(
@@ -77,7 +79,7 @@ def validate_task_shape(task_id: str, task: dict, require_rich: bool = True):
 
 
 def validate_title(task_id: str, task: dict):
-    """Titles must STAND ALONE (Ant 2026-06-29): a "#NNN" task-number reference in a
+    """Titles must STAND ALONE (the owner 2026-06-29): a "#NNN" task-number reference in a
     title is meaningless without looking that number up, and makes tasks hard to tell
     apart on the board and in conversation. Reject a task-number token in the title so
     every title is self-descriptive and distinguishable. Applied at create time only
@@ -160,7 +162,7 @@ def validate_decision(task_id: str, task: dict):
 def warn_unstructured_decision(task_id: str, task: dict):
     """Safety net (#326): a genuine Ant-decision must be BORN structured, or it
     silently renders as scraped prose instead of a one-tap card (#280/#314/#323).
-    Nothing enforced that before. Heuristic (Ant 2026-07-20): owner==ant AND a
+    Nothing enforced that before. Heuristic (the owner 2026-07-20): owner==ant AND a
     non-empty nextDecisionPoint AND no decisionOptions == a thin prose decision.
     WARN (not raise) — the signal has false positives (an ant-owned task need not
     be a decision), so surface it without blocking creation; promote to a hard
@@ -175,6 +177,36 @@ def warn_unstructured_decision(task_id: str, task: dict):
             f"one-tap card. Add decisionOptions/recommendation/decisionContext (#326).",
             file=sys.stderr,
         )
+
+
+def validate_desk_step(task_id: str, task: dict):
+    """Validate the optional deskStep (#15930): the step a person must do while sitting at one
+    machine to unblock this task. Review Session's "I'm at <machine>" mode ranks these first, and
+    marking the step done runs `probe` (exit 0 = done) before the blocker is cleared, so a
+    malformed record would mis-route or falsely clear work.
+      {"machine": "<<MACHINE_1_ID>>"|"<<MACHINE_2_ID>>"|"studio"|"ops-thinkpad"|"any",
+       "action": "<what to do, one plain sentence>",
+       "probe": "<shell command, exit 0 = done>"}   # optional
+    """
+    ds = task.get("deskStep")
+    if ds is None:
+        return
+    if not isinstance(ds, dict):
+        raise ValueError(f"{task_id}: deskStep must be an object {{machine, action, probe?}}")
+    unknown = sorted(set(ds) - {"machine", "action", "probe"})
+    if unknown:
+        raise ValueError(f"{task_id}: deskStep has unknown keys: {', '.join(unknown)}")
+    machine = ds.get("machine")
+    if machine not in VALID_DESK_MACHINES:
+        raise ValueError(
+            f"{task_id}: deskStep.machine must be one of {', '.join(sorted(VALID_DESK_MACHINES))}"
+        )
+    action = ds.get("action")
+    if not isinstance(action, str) or not action.strip():
+        raise ValueError(f"{task_id}: deskStep.action must be a non-empty string")
+    probe = ds.get("probe")
+    if probe is not None and (not isinstance(probe, str) or not probe.strip()):
+        raise ValueError(f"{task_id}: deskStep.probe must be a non-empty string when present")
 
 
 def validate_done_when(task_id: str, task: dict):
@@ -211,6 +243,41 @@ def validate_done_when(task_id: str, task: dict):
             )
 
 
+def validate_prerequisites(task_id: str, task: dict, tasks: list, archived_ids=()):
+    """Validate the optional structured `prerequisites` edge list (#8738, workflow slice 6).
+
+    A task is claimable only when every id here is done (free-work, claim-next, the
+    queue-runner and task_state.blockers all read it). The list must be '#NNN' strings
+    naming tasks that exist (active or archived), never the task itself, and the edges
+    must not form a cycle: a cycle would make every task in it permanently unclaimable.
+    """
+    prereqs = task.get("prerequisites")
+    if prereqs is None:
+        return
+    if not isinstance(prereqs, list) or not all(
+        isinstance(p, str) and re.fullmatch(r"#\d+", p) for p in prereqs
+    ):
+        raise ValueError(f"{task_id}: prerequisites must be a list of '#NNN' task ids")
+    if task_id in prereqs:
+        raise ValueError(f"{task_id}: prerequisites cannot name the task itself")
+    known = {t.get("taskId") for t in tasks} | set(archived_ids)
+    unknown = [p for p in prereqs if p not in known]
+    if unknown:
+        raise ValueError(f"{task_id}: prerequisites name unknown task ids: {', '.join(unknown)}")
+    # Cycle check over the graph with this task's candidate edges substituted in.
+    edges = {t.get("taskId"): list(t.get("prerequisites") or []) for t in tasks}
+    edges[task_id] = list(prereqs)
+    stack, seen = list(prereqs), set()
+    while stack:
+        cur = stack.pop()
+        if cur == task_id:
+            raise ValueError(f"{task_id}: prerequisites would create a dependency cycle")
+        if cur in seen:
+            continue
+        seen.add(cur)
+        stack.extend(edges.get(cur, []))
+
+
 def validate_wake(task_id: str, task: dict):
     """Validate the optional structured wakeWhen / wakeAction (task-wake sweep). When present
     they must be USABLE — the sweep evaluates the condition and auto-fires the action
@@ -241,6 +308,20 @@ def validate_wake(task_id: str, task: dict):
             cmd = ww.get("cmd")
             if not isinstance(cmd, str) or not cmd.strip():
                 raise ValueError(f"{task_id}: wakeWhen.type=check requires a non-empty 'cmd' string")
+        if wtype == "meeting":
+            from datetime import datetime as _dt
+            for k in ("date", "by"):
+                v = ww.get(k)
+                try:
+                    _dt.fromisoformat(str(v).replace("Z", "+00:00"))
+                    ok = isinstance(v, str)
+                except ValueError:
+                    ok = False
+                if not ok:
+                    raise ValueError(f"{task_id}: wakeWhen.type=meeting requires an ISO '{k}' (got {v!r})")
+            m = ww.get("match")
+            if not isinstance(m, list) or not [w for w in m if isinstance(w, str) and w.strip()]:
+                raise ValueError(f"{task_id}: wakeWhen.type=meeting requires 'match': a non-empty list of words")
         # A wakeWhen only makes sense for a paused task; the sweep only scans `waiting`.
         if task.get("state") not in (None, "waiting"):
             raise ValueError(
@@ -255,6 +336,10 @@ def validate_wake(task_id: str, task: dict):
         if kind not in VALID_WAKE_ACTIONS:
             raise ValueError(
                 f"{task_id}: wakeAction.kind must be one of {', '.join(sorted(VALID_WAKE_ACTIONS))}")
+        if kind == "resume":
+            b = wa.get("brief")
+            if not isinstance(b, str) or not b.strip():
+                raise ValueError(f"{task_id}: wakeAction.kind=resume requires 'brief': a repo path to the resume brief")
 
 
 def _validate_iso_date(label: str, val) -> None:

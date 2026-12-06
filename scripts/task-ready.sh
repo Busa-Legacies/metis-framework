@@ -15,6 +15,8 @@
 #   3  — UNKNOWN: no canonical task entry found or canonical task state unreadable
 
 set -euo pipefail
+# #13750: an unexpected helper failure must read as UNKNOWN (3), never BLOCKED (1).
+trap 'echo ""; echo "✗ UNKNOWN — a helper failed unexpectedly (line $LINENO); verify manually before starting"; exit 3' ERR
 
 REPO="${REPO_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 TASK_DOMAIN="$REPO/scripts/task-domain.py"
@@ -135,6 +137,12 @@ if [[ $verify_exit -eq 0 ]]; then
   exit 2
 elif [[ $verify_exit -eq 2 ]]; then
   echo "  → no automated verify available (normal for new/research tasks)"
+elif [[ $verify_exit -ge 126 ]]; then
+  # #13750: 126/127/signal = the verify helper could not run; that is not "not done yet".
+  echo "$verify_out" | sed 's/^/    /'
+  echo ""
+  echo "✗ UNKNOWN — task-verify could not run (exit $verify_exit); verify manually before starting"
+  exit 3
 else
   echo "  → verify failed (expected — task not yet done)"
 fi

@@ -272,7 +272,7 @@ def doneWhen(id, tasks=None):
 
 
 def blockers(id, tasks=None):
-    """Prerequisite taskIds (#NNN) declared in the canonical blockerOrNone field.
+    """Prerequisite taskIds (#NNN): the structured `prerequisites` list plus any #NNN in blockerOrNone.
 
     'none'/empty -> []. Order-preserving, de-duped. If blockerOrNone names a
     #NNN that is not present in tasks.json, the canonical-looking id token is
@@ -284,10 +284,12 @@ def blockers(id, tasks=None):
     rec = _record(id, tasks)
     if not rec:
         return []
+    # #8738: the structured `prerequisites` list comes first; prose ids in blockerOrNone
+    # are still honoured (legacy form) and unioned after it.
+    out = [p for p in (rec.get("prerequisites") or []) if isinstance(p, str)]
     bo = rec.get("blockerOrNone")
     if not bo or str(bo).strip().lower() in ("none", ""):
-        return []
-    out = []
+        return list(dict.fromkeys(out))
     for n in _ID_IN_TEXT_RE.findall(str(bo)):
         tid = resolve(n, tasks) or f"#{n}"
         if tid not in out:

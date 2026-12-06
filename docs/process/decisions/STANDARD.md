@@ -1,3 +1,13 @@
+---
+title: Decision Record (DR) Standard
+type: decision-record
+tags: [process, decisions, decision, protocol]
+related:
+- docs/process/decisions/DR-0001-boris-cherny-config-hardening.md
+- docs/process/decisions/README.md
+- docs/process/decisions/TEMPLATE.md
+code: [ClaudeCode/memory/MEMORY.md, scripts/decision-record.py]
+---
 # Decision Record (DR) Standard
 
 Last updated: 2026-06-02
@@ -39,7 +49,7 @@ Create a DR when a cluster of work meets **any** of these:
    sync/lock model, agent protocols.
 3. **A non-obvious choice between alternatives.** You picked A over B for reasons that won't be
    obvious from the diff and that a future session would otherwise have to re-derive.
-4. **Ant says "this is a milestone."**
+4. **the owner says "this is a milestone."**
 
 **Do NOT create a DR for:** routine task completion, bug fixes with an obvious cause, content
 edits, dependency bumps, or anything whose "why" is fully self-evident from the commit message.
@@ -59,7 +69,7 @@ If just the diff: no DR.
 - **Fields:** see [TEMPLATE.md](TEMPLATE.md). Required: `Status`, `Date`, `Context`, `Decision`,
   `Changes`, `Consequences`. Optional: `Alternatives`, `Supersedes` / `Superseded-by`.
 - **Status values:** `Proposed` · `Accepted` · `Superseded by DR-NNNN` · `Reverted`.
-  - A DR that Ant approves *within the same session it is written* may start at `Accepted`: `Proposed` is only for decisions left open for later review.
+  - A DR that the owner approves *within the same session it is written* may start at `Accepted`: `Proposed` is only for decisions left open for later review.
 
 ## The why↔what link (bidirectional)
 

@@ -75,7 +75,7 @@ for f in ${check_files[@]+"${check_files[@]}"}; do
         }
         infm { next }
         { print }
-    ' "$f" | wc -l)
+    ' "$f" | wc -l | tr -d '[:space:]')  # macOS wc pads; keep the count bare for the gate log
     if [ "$n" -gt 60 ]; then
         bad="${bad}$(basename "$f") is $n body lines (>60, frontmatter excluded) — trim to the durable fact"$'\n'
     fi

@@ -1,3 +1,11 @@
+---
+title: 'DR-0002: Adopt a Decision Record standard for system milestones'
+type: decision-record
+tags: [process, decisions, decision, protocol]
+related:
+- docs/process/decisions/DR-0001-boris-cherny-config-hardening.md
+code: [ClaudeCode/CLAUDE.md, scripts/decision-record.py]
+---
 # DR-0002: Adopt a Decision Record standard for system milestones
 
 - **Status:** Accepted

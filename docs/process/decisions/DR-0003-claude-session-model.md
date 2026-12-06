@@ -1,3 +1,11 @@
+---
+title: 'DR-0003: Claude session model: per-window persistence, not a single shared session'
+type: decision-record
+tags: [process, decisions, sessions, models, decision]
+related:
+- docs/process/claude-session-persistence.md
+code: [scripts/claude-tmux.sh]
+---
 # DR-0003: Claude session model: per-window persistence, not a single shared session
 
 - **Status:** Accepted

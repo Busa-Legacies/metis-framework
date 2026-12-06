@@ -1,3 +1,10 @@
+---
+title: 'DR-NNNN: <Title>'
+type: decision-record
+tags: [process, decisions, decision]
+related: []
+code: []
+---
 # DR-NNNN: <Title>
 
 - **Status:** Proposed

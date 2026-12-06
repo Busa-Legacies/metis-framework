@@ -37,19 +37,19 @@ reap_out=$("$REPO/scripts/reap-bg-tasks.sh" --kill --quiet 2>&1) || true
 check "orphaned bg-task reaper" "ok"
 [ -n "$reap_out" ] && echo "  reap: $reap_out"
 
-# 1. working-context.md line count
-# Graduated budget: the 35-line target is enforced at WRITE time by
-# working-context-update.py --enforce-budget (which refuses to clobber concurrent
-# sessions' threads). When several active sessions each legitimately own threads the
-# file can sit just over 35 — that's a WARN (prune your done threads), not a hard FAIL.
-# Only a genuine runaway (>45) fails the close.
-wc_lines=$(wc -l < "$REPO/workspace/memory/working-context.md" 2>/dev/null || echo 999)
-if [ "$wc_lines" -le 35 ]; then
-  check "working-context.md ≤35 lines (${wc_lines})" "ok"
-elif [ "$wc_lines" -le 45 ]; then
-  check "working-context.md line budget (${wc_lines})" "warn:over the 35-line target — acceptable under concurrent multi-session load; prune your own done threads (ops-only, never clobber others')"
+# 1. working-context.md size budget (bytes, not lines: the board loads into every
+# session, and one thread line can be ~2KB, so line count hid the real cost; changed
+# 2026-10-16 from the 35/45-line check). New threads are capped at 400 chars on write
+# by working-context-update.py, so the file shrinks as owners update their threads.
+# Warn over the target (acceptable under multi-session load); fail only a runaway.
+wc_bytes=$(wc -c < "$REPO/workspace/memory/working-context.md" 2>/dev/null || echo 999999)
+wc_bytes=$((wc_bytes + 0))
+if [ "$wc_bytes" -le 16000 ]; then
+  check "working-context.md ≤16KB (${wc_bytes}B)" "ok"
+elif [ "$wc_bytes" -le 22000 ]; then
+  check "working-context.md size (${wc_bytes}B)" "warn:over the 16KB target — trim your own threads to status + next step (ops-only, never clobber others')"
 else
-  check "working-context.md ≤45 lines" "${wc_lines} lines — runaway; prune completed threads (--remove, ops-only)"
+  check "working-context.md ≤22KB" "${wc_bytes}B — runaway; trim threads to ≤400 chars and remove completed ones (ops-only)"
 fi
 
 # 1b. dotfiles/tmux.conf parses — validate on an isolated socket (-L cfgcheck) so a

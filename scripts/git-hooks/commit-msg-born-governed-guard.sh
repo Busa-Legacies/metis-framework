@@ -28,9 +28,9 @@ case "$MSG" in
   *"[auto-sync]"*|"Merge "*|"Revert "*|"fixup!"*|"squash!"*) exit 0 ;;
 esac
 
-# Extract unique #NNN tokens (3+ digits to avoid matching #1/#12 noise like issue refs).
+# Extract unique #NNN tokens (3+ digits to avoid #1/#12 noise; no upper bound, ids passed 9999 and a 4-digit cap read #11808 as #1180).
 nums="$(printf '%s\n' "$MSG" \
-  | grep -oE '#[0-9]{3,4}' \
+  | grep -oE '#[0-9]{3,}' \
   | sed 's/#//' \
   | sort -u)"
 [ -n "$nums" ] || exit 0

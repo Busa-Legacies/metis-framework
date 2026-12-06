@@ -32,8 +32,14 @@ WORK_TYPES = {
 RISK_HINTS = {"auto", "low", "medium", "high", "critical"}
 MUTATION_HINTS = {"auto", "read-only", "proposal-only", "mutates", "external", "live-runtime"}
 
-LOCAL_ENGINE = "qwen-shallow"  # deep local default -> <<MACHINE_1_ID>> 35B. (Ant 2026-09-04 #5305 flipped this to Studio 35B; the placement invariant then DISABLED Studio's 35B — Studio now serves only the single-slot 235B via DEEP_RESEARCH_ENGINE, so the catch-all default belongs on the always-on <<MACHINE_1_ID>> 35B, not a dead :8081. Reconciled 2026-09-05, verified :8081 studio=000.)
-DEEP_RESEARCH_ENGINE = "qwen235-studio"  # deep scout RESEARCH -> Studio 235B reasoning lane (Ant 2026-09-04). Batch/async (~15-17 tok/s sole-resident); falls open to <<MACHINE_1_ID>> (qwen-shallow) when dark. Studio's own 35B is DISABLED (one heavy model per box), so the degrade target is <<MACHINE_1_ID>>, not a Studio 35B.
+LOCAL_ENGINE = "qwen-shallow"  # deep local default -> <<MACHINE_1_ID>> 35B, the always-up slot and every Studio route's fallback (docs/process/fleet-local-model-placement.md).
+DEEP_RESEARCH_ENGINE = "qwen235-studio"  # deep scout RESEARCH -> Studio 235B reasoning lane (the owner 2026-09-04). Batch/async (~10-17 tok/s); falls open to <<MACHINE_1_ID>> (qwen-shallow) when dark or busy.
+# Studio second 35B slot (#5465, the owner 2026-10-20): same weights as LOCAL_ENGINE on its own Studio
+# slot. Long generation lanes (smith implementation drafts, scribe, steward) default here so they
+# stop queueing on <<MACHINE_1_ID>>'s single slot; dispatch fails it open to LOCAL_ENGINE when dark.
+STUDIO_LOCAL_ENGINE = "qwen-studio"
+LOCAL_ENGINES = frozenset({LOCAL_ENGINE, STUDIO_LOCAL_ENGINE})
+STUDIO_LOCAL_ROLES = frozenset({"scribe", "steward"})
 # Light local engine (#1054): the remote 7B, hosted on <<MACHINE_2_ID>> since 2026-08-14 (was the M2 Air —
 # see the ENGINE_MAP note in scripts/dispatch for the measured reason it moved). Only SHALLOW scout
 # lookups route here; deep/substantive research stays on the more capable 35B (LOCAL_ENGINE). The
@@ -42,8 +48,29 @@ DEEP_RESEARCH_ENGINE = "qwen235-studio"  # deep scout RESEARCH -> Studio 235B re
 LIGHT_LOCAL_ENGINE = "qwen7-air"
 MINI_CODEX_ENGINE = "5.4m-shallow"
 STANDARD_CODEX_ENGINE = "5.4-standard"
-DEEP_CODEX_ENGINE = "5.5-deep"
+DEEP_CODEX_ENGINE = "5.4-deep"
+# Retired engine names still accepted from old callers and found in old ledger rows. "5.5-deep"
+# was renamed 2026-10-21 because it has run gpt-5.4 since gpt-5.5 left the plan; the old name
+# hid which model did the work (#11945).
+ENGINE_ALIASES = {"5.5-deep": "5.4-deep"}
+
+
+def canonical_engine(name):
+    """Map a retired engine name to its current one; anything else passes through."""
+    return ENGINE_ALIASES.get(name, name)
 SONNET_ENGINE = "sonnet-standard"
+CODEX_ENGINES = frozenset({MINI_CODEX_ENGINE, STANDARD_CODEX_ENGINE, DEEP_CODEX_ENGINE, "5.5-deep"})
+
+
+def main_safe_engine(role: str, engine: str, *, high_judgment: bool = False,
+                     claude_ok: bool = True) -> str:
+    """Task 13820: codex 0.164 (OpenClaw 2026.10.10) refuses any agent whose tools.exec.mode is
+    allowlist, and main runs that way, so a Codex route for main would fail every time.
+    the owner chose 2026-11-03 to keep main off Codex rather than loosen its exec rules.
+    High-judgment routes go to Sonnet when Claude is allowed; the rest go to the free Studio 235B."""
+    if role != "main" or canonical_engine(engine) not in CODEX_ENGINES:
+        return engine
+    return SONNET_ENGINE if (high_judgment and claude_ok) else DEEP_RESEARCH_ENGINE
 
 # Frontier tier (#865): the hardest work is *assigned* Claude Fable 5 — but Fable is
 # opt-in and MUST NOT be a headless or subagent-fan-out default (~2x Opus burn + a
@@ -86,7 +113,7 @@ SHALLOW_SCOUT_MAX_CHARS = 600  # briefs longer than this read as deep research �
 # Deep-reasoning markers for the NON-scout hard-reasoning classes (#5305, plan Option A): a
 # review/quality or planning brief that is a hard, latency-TOLERANT reasoning job — deep review,
 # self-review scoring, premortem, synthesis, insight distillation — routes to the Studio 235B
-# (Ant 2026-09-04). Reuses the deep-scout markers plus a few class-specific ones. Bulk/shallow
+# (the owner 2026-09-04). Reuses the deep-scout markers plus a few class-specific ones. Bulk/shallow
 # review + coordination planning stay on the Codex shield so a fast QA pass isn't slowed by the
 # ~20 tok/s 235B; security/critical never reach here (routed high above).
 DEEP_REASONING_TERMS = re.compile(
@@ -162,13 +189,20 @@ def _has_external_action(message: str) -> bool:
 # would otherwise force critical/security classification on a benign edit task.
 _REF_BLOCK = re.compile(r"=== TARGET FILE:.*?=== END TARGET FILE ===", re.S)
 _REF_MARKER_LINE = re.compile(r"^=== TARGET FILE:.*$", re.M)
+# Path-only metadata (queue-runner's "Workspace: <path>" header). A folder name such as
+# wt-9558-strip must not read as a destructive verb: routing depends on the task, not on
+# the directory it runs from (task 9583).
+_WORKSPACE_LINE = re.compile(r"^Workspace: .*$", re.M)
 
 
 def _strip_reference_blocks(message: str) -> str:
-    """Remove inlined TARGET FILE reference content before keyword inference."""
-    if not message or "=== TARGET FILE:" not in message:
+    """Remove inlined TARGET FILE content and path-only metadata before keyword inference."""
+    if not message:
         return message
-    stripped = _REF_BLOCK.sub("", message)        # full (file-body) blocks
+    stripped = _WORKSPACE_LINE.sub("", message)
+    if "=== TARGET FILE:" not in stripped:
+        return stripped
+    stripped = _REF_BLOCK.sub("", stripped)        # full (file-body) blocks
     stripped = _REF_MARKER_LINE.sub("", stripped)  # leftover bodyless markers
     return stripped
 
@@ -233,9 +267,15 @@ def infer_work_type(role: str, message: str, hint: str = "auto") -> str:
 def infer_risk(message: str, work_type: str, hint: str = "auto") -> str:
     if hint != "auto":
         return hint
-    message = _strip_reference_blocks(message)
-    if CRITICAL_TERMS.search(message):
+    # The money floor reads the FULL message (task 7755, security finding 2): the lane
+    # receives the TARGET FILE blocks too, so a money-movement instruction wrapped in one
+    # must still classify critical. CRITICAL_TERMS matches execution phrases only, so the
+    # quoted-source false positives the stripping exists for (#812) do not come back. The
+    # noisier SECURITY/external terms stay on the stripped instruction: running them over
+    # inlined code stalled the whole queue on 2026-08-09.
+    if CRITICAL_TERMS.search(message or ""):
         return "critical"
+    message = _strip_reference_blocks(message)
     if SECURITY_TERMS.search(message) or _has_external_action(message):
         return "high"
     if work_type in HIGH_RISK_WORK:
@@ -248,9 +288,9 @@ def infer_risk(message: str, work_type: str, hint: str = "auto") -> str:
 def infer_mutation(message: str, work_type: str, hint: str = "auto") -> str:
     if hint != "auto":
         return hint
-    message = _strip_reference_blocks(message)
-    if CRITICAL_TERMS.search(message):
+    if CRITICAL_TERMS.search(message or ""):  # full message, as in infer_risk (task 7755)
         return "live-runtime"
+    message = _strip_reference_blocks(message)
     if _has_external_action(message):
         return "external"
     if work_type in IMPLEMENTATION_WORK or IMPLEMENTATION_TERMS.search(message):
@@ -263,7 +303,7 @@ def infer_mutation(message: str, work_type: str, hint: str = "auto") -> str:
 def _claude_tier_allowed(override: bool | None) -> bool:
     """Anthropic (Claude) is the orchestrator's own usage pool. Unattended daemons
     set DISPATCH_NO_CLAUDE_TIER=1 so autonomous cycles never draw from it — the
-    ladder substitutes the equivalent Codex tier instead (Codex is Ant's separate
+    ladder substitutes the equivalent Codex tier instead (Codex is the owner's separate
     ChatGPT quota, with its own <10% fallback to free local). This encodes the
     CLAUDE.md doctrine ("route generation to free/Codex lanes, reserve Claude for
     interactive orchestration") as a mechanical ceiling, not a per-task judgment
@@ -365,7 +405,7 @@ def is_frontier(task) -> bool:
 HEADLESS_FABLE_MAX_READING_AGE_S = int(os.environ.get("HEADLESS_FABLE_MAX_READING_AGE_S", "900"))
 
 
-def headless_fable_budget_gate(budget=None, spend_account=None, now=None) -> dict:
+def headless_fable_budget_gate(budget=None, spend_account=None, now=None, burn=False) -> dict:
     """The ONE fail-closed budget core every headless-Fable path consults (#4869 item 2).
 
     Callers: ``headless_fable_gate`` (queue-runner dispatch), ``run-task.py`` (armed
@@ -402,7 +442,11 @@ def headless_fable_budget_gate(budget=None, spend_account=None, now=None) -> dic
         adv = {"verdict": "unknown", "advice": "fable advisory unavailable"}
     band = adv.get("verdict")
     trusted = bool(adv.get("trusted_7d"))
-    if band != "clear":
+    # burn=True (the weekly-pace governor's final-day burn, task 7755 SEC1) relaxes ONLY the
+    # band: 'caution' is allowed because the burn exists to spend leftover weekly budget.
+    # prefer_opus/unknown still block, and every check below (trust, freshness, account)
+    # applies unchanged.
+    if band != "clear" and not (burn and band == "caution"):
         return {"allowed": False, "band": band, "advisory": adv,
                 "reason": f"band={band}: {adv.get('advice', '')} — leaving for a main session"}
     if not trusted:
@@ -412,11 +456,11 @@ def headless_fable_budget_gate(budget=None, spend_account=None, now=None) -> dic
         return {"allowed": False, "band": band, "advisory": adv,
                 "reason": ("band=clear but 7d reading is untrusted/stale — fail-closed, "
                            "leaving for a main session")}
-    # Freshness floor (#4869 item 1): derive the reading's age from its source string
-    # (statusline-metrics = 0s; budget-ledger/fleet-signal embed "(<N>s old)").
+    # Freshness floor (#4869 item 1): the 7d figure's own numeric age (task 12475), never a
+    # parse of the display source string.
     try:
-        from account_budget import _seven_day_reading_age
-        age = _seven_day_reading_age(adv.get("source") or "")
+        from account_budget import seven_day_reading_age
+        age = seven_day_reading_age(b)
     except Exception:
         age = None
     if age is None or age > HEADLESS_FABLE_MAX_READING_AGE_S:
@@ -516,7 +560,18 @@ def frontier_assignment(task=None, *, frontier: bool | None = None, budget=None)
                      + adv.get("advice", ""))}
 
 
-def resolve_default_engine(
+def resolve_default_engine(role: str, message: str, **kwargs) -> DispatchPolicyDecision:
+    """Resolve a default engine and guard metadata for a dispatch request."""
+    d = _resolve_default_engine(role, message, **kwargs)
+    engine = main_safe_engine(role, d.engine, high_judgment=d.risk in {"high", "critical"},
+                              claude_ok=_claude_tier_allowed(kwargs.get("allow_claude_tier")))
+    if engine == d.engine:
+        return d
+    return replace(d, engine=engine,
+                   reason=d.reason + " · main kept off Codex (exec allowlist; task 13820)")
+
+
+def _resolve_default_engine(
     role: str,
     message: str,
     *,
@@ -532,7 +587,10 @@ def resolve_default_engine(
     mut = infer_mutation(message, wt, mutation)
     claude_ok = _claude_tier_allowed(allow_claude_tier)
 
-    if local_failures >= 2 and rk in {"low", "medium"}:
+    # Task 7755 security finding 3: this escalation used to return before the mutation
+    # floors, so two local failures dropped the approval gate on external and
+    # live-runtime work. Those now fall through to the gated branch below.
+    if local_failures >= 2 and rk in {"low", "medium"} and mut not in {"external", "live-runtime"}:
         return DispatchPolicyDecision(
             engine=MINI_CODEX_ENGINE,
             work_type=wt,
@@ -575,8 +633,12 @@ def resolve_default_engine(
             # the paid provider is down (the Anthropic "extra usage" rejection) or
             # silently burn quota. The local_failures>=2 net still escalates to Codex
             # when local genuinely can't do it.
-            engine = LOCAL_ENGINE
-            reason = "high-risk proposal-only draft routes to free local MLX (no execution capability; escalates to Codex on repeated local failure)"
+            # #10300 (the owner 2026-10-17): these drafts are batch work nobody waits on, so
+            # they go to the free Studio 235B (stronger, idle most of the day) rather
+            # than the <<MACHINE_1_ID>> 35B. dispatch fails qwen235-studio open to the 35B when
+            # the Studio is dark/busy, so this never wedges a draft.
+            engine = DEEP_RESEARCH_ENGINE
+            reason = "high-risk proposal-only draft routes to the free Studio 235B (no execution capability; fails open to the <<MACHINE_1_ID>> 35B; escalates to Codex on repeated local failure)"
         else:
             # Executing high-risk, OR proven repeated local failure → paid high-judgment
             # route. Prefer STANDARD Codex (5.4) over Sonnet even when Claude is allowed:
@@ -605,12 +667,13 @@ def resolve_default_engine(
         # reserved for work local can't do OR external/live-runtime scope. When Claude
         # IS allowed (interactive/attended), keep the Codex-grade code route unchanged.
         if not claude_ok and rk in {"low", "medium"} and mut not in {"external", "live-runtime"}:
+            # #5465: on the Studio 35B slot, not <<MACHINE_1_ID>>'s (smith timed out 16% queueing there).
             return DispatchPolicyDecision(
-                engine=LOCAL_ENGINE,
+                engine=STUDIO_LOCAL_ENGINE,
                 work_type=wt,
                 risk=max(rk, "medium", key=["low", "medium", "high", "critical"].index),
                 mutation=mut,
-                reason="autonomous implementation defaults to free local Qwen (no-Claude ceiling); escalates to Codex on repeated local failure",
+                reason="autonomous implementation defaults to free local Qwen on the Studio 35B slot (no-Claude ceiling; falls open to the <<MACHINE_1_ID>> 35B); escalates to Codex on repeated local failure",
                 requires_approval=False,
                 proposal_only=True,
             )
@@ -693,7 +756,7 @@ def resolve_default_engine(
         # mlx-keepwarm). VERIFIED live 2026-09-05: a warm qwen7-air scout dispatch routes to
         # <<MACHINE_2_ID>> and returns (~73s on a full scout preamble — the 7B is genuinely slower than
         # <<MACHINE_1_ID>>'s 35B, so keep ONLY genuinely light/short lookups here); a dark/cold <<MACHINE_2_ID>>
-        # fails open to <<MACHINE_1_ID>>'s 35B. Ant's posture (2026-09-05): on-demand — route light work
+        # fails open to <<MACHINE_1_ID>>'s 35B. the owner's posture (2026-09-05): on-demand — route light work
         # here WHEN IT'S ON, never force it always-on. Historically 0 of 91 calls (#4517) because
         # the shallow-scout gate rarely fires, not because the route was broken.
         return DispatchPolicyDecision(
@@ -708,7 +771,7 @@ def resolve_default_engine(
 
     if role == "scout" and wt == "research":
         # Deep research fell past the shallow check -> the Studio 235B reasoning lane
-        # (Ant 2026-09-04, #5305: "route deep research to the 235b"). Big-model reasoning
+        # (the owner 2026-09-04, #5305: "route deep research to the 235b"). Big-model reasoning
         # for substantive investigations; batch/async speed (~11-20 tok/s). The dispatch
         # wrapper fails this open to <<MACHINE_1_ID>> (qwen-shallow) when the Studio is dark.
         return DispatchPolicyDecision(
@@ -721,12 +784,24 @@ def resolve_default_engine(
             proposal_only=True,
         )
 
+    # #5465 (the owner 2026-10-20): scribe/steward generation leaves <<MACHINE_1_ID>>'s single slot for the
+    # Studio 35B slot. warden stays on its Codex review route above on purpose: a different
+    # model family checking Qwen-authored drafts is the point of that gate.
+    # Task 13810 (the owner 2026-11-03): every bounded low-risk dispatch now defaults to the Studio
+    # 35B slot, not only scribe/steward. <<MACHINE_1_ID>>'s single :8081 slot logged 1,106 DEGRADED/DOWN
+    # incidents since 2026-08-17 and is the always-up interactive lane; the Studio slot runs the
+    # same weights and dispatch fails it open to LOCAL_ENGINE when dark. METIS_LOCAL_DEFAULT=<<MACHINE_1_ID>>
+    # pins the old route.
+    if os.environ.get("METIS_LOCAL_DEFAULT", "").strip().lower() == "<<MACHINE_1_ID>>" and role not in STUDIO_LOCAL_ROLES:
+        engine, reason = LOCAL_ENGINE, "bounded low-risk draft/summary/research routes to the <<MACHINE_1_ID>> 35B (METIS_LOCAL_DEFAULT=<<MACHINE_1_ID>>)"
+    else:
+        engine, reason = STUDIO_LOCAL_ENGINE, "bounded low-risk generation routes to the Studio 35B slot (falls open to the <<MACHINE_1_ID>> 35B)"
     return DispatchPolicyDecision(
-        engine=LOCAL_ENGINE,
+        engine=engine,
         work_type=wt,
         risk=rk,
         mutation=mut,
-        reason="bounded low-risk draft/summary/research routes to the <<MACHINE_1_ID>> 35B (qwen-shallow)",
+        reason=reason,
         requires_approval=False,
         proposal_only=True,
     )
@@ -747,7 +822,7 @@ EVAL_ROUTING_ENV = "METIS_EVAL_ROUTING"
 # instead-of-implemented: 33% vs 27%), while 5.4-standard is the only engine measurably better
 # (6% over n=2174). That comparison is conservative — 5.4-standard already carries 67% of
 # high-risk smith work against local's 16% and still fails four times less often.
-# Ant's call 2026-08-21, made as an explicit cost trade. Kept separate from MINI_CODEX_ENGINE
+# the owner's call 2026-08-21, made as an explicit cost trade. Kept separate from MINI_CODEX_ENGINE
 # so the local-failure net and the warden shield path are unaffected.
 EVAL_ADVISORY_TARGET = STANDARD_CODEX_ENGINE
 
@@ -768,7 +843,8 @@ def apply_correctness_advisory(decision: "DispatchPolicyDecision", role: str,
     if not enabled:
         return decision
     # Floors are sacrosanct: only advise on the reversible low/medium LOCAL draft path.
-    if decision.risk not in {"low", "medium"} or decision.engine != LOCAL_ENGINE:
+    # Both 35B slots run the same weights, so the corpus history under LOCAL_ENGINE judges both.
+    if decision.risk not in {"low", "medium"} or decision.engine not in LOCAL_ENGINES:
         return decision
     ec = _ec
     if ec is None:

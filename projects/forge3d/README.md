@@ -32,10 +32,14 @@ describe  →  agent writes/edits .scad  →  render PNGs  →  review & refine 
 ```
 projects/forge3d/
 ├── lib/x1c.scad              # X1C build constants + helpers (rbox, bed_report)
+├── lib/joinery.scad          # in-house joints: snaps, screws/inserts, twist-lock, buckles (JOINERY.md)
+├── lib/joinery-threads.scad  # printed threads (wraps pinned BOSL2)
+├── JOINERY.md                # which joint when, fits, calibration, coupon results
 ├── models/<name>/<name>.scad # one parametric model per folder
 │   └── renders/              # committed PNGs — the visual history of the design
 ├── scripts/
 │   ├── stl-bbox.py           # STL bounding-box + bed-fit check (pure stdlib)
+│   ├── print-queue.py        # cross-project queue of print-ready models + plate planner
 │   └── forge3d-selftest.py   # verify the toolchain + example end-to-end
 ├── viewer.html               # browser STL viewer with orbit/zoom + bed-fit stats
 └── README.md
@@ -91,8 +95,67 @@ but browser security blocks `?model=...` fetches from `file://` URLs.
 
 The model is designed in millimeters at 1:1: no scaling needed on import.
 
+## Print queue (plan every plate across projects)
+`print-queue.jsonl` is one list of everything that is sliced, checked and waiting for
+the printer, across all model folders. Before any plate is sent, run the plan: it groups
+the ready items that can share a plate (same material, colour, AMS tray, temperatures and
+layer height), packs them onto the 256 mm bed, and reports fill, grams and time per plate.
+
+```bash
+python3 projects/forge3d/scripts/print-queue.py list                      # what is queued
+python3 projects/forge3d/scripts/print-queue.py plan --spool-grams 250    # plates to print next
+python3 projects/forge3d/scripts/print-queue.py add --id <project>/<part> --title "..." \
+    --material PETG --colour black --tray 2 --grams 20 --minutes 45 --footprint 120x80
+python3 projects/forge3d/scripts/print-queue.py mark <project>/<part> printed
+```
+
+When the plan puts several items on one plate, slice them together, then name that staged
+plate on each item with `set <id> --shared-plate <path>`. The plan then reports the plate
+"as staged together" instead of "needs a combined slice + QA". A part from another model
+folder joins an aquarium plate through `xsrc()` in `stage-print-campaign.sh` (a link, not a
+copy), so the same preflight and send path covers it.
+
+- **When a part is staged** (sliced + QA passed), `add` it with its real grams, minutes
+  and bed footprint. `--status waiting --gate "..."` for a part that is ready but blocked
+  on something (a fit test, a spool, a decision).
+- **Before each send**, run `plan`. A plate marked "as staged" goes out as is. A plate
+  marked "needs a combined slice + QA" means several parts would fit together: slice them
+  as one plate and run the usual checks before sending.
+- **After the print**, `mark ... printed` (or `dropped`).
+
+### Coordinating sessions on one printer (#14130)
+Several sessions share the one X1C, so a combined plate is claimed, sent and closed through
+the queue, never by hand:
+
+```bash
+# 1. claim + build the plate (packs one 3mf, slices it; items must be ready + compatible)
+python3 projects/forge3d/scripts/print-queue.py compose <name> --items a/x,b/y --by <session> [--dry-run]
+python3 projects/forge3d/scripts/print-queue.py plates            # live plates + who holds the printer
+# 2. send, only after the owner confirms the bed is clear and the spool (dry run first, then --go)
+python3 projects/forge3d/scripts/print-queue.py send <name> --by <session> --bed-clear "the owner <when>"
+python3 projects/forge3d/scripts/print-queue.py send <name> --by <session> --bed-clear "the owner <when>" --go
+# 3. watch it; the watcher closes the plate itself when the print ends
+WATCH_PLATE=<name> python3 projects/forge3d/scripts/bambu-watch.py      # run_in_background
+```
+
+- `compose` claims its items for 3 hours (`--ttl-min`); other sessions' `list`/`plan` skip
+  claimed items, and a second compose of the same item is refused. `release` gives them back.
+- `send` refuses a busy printer, a tray holding the wrong material, a slice-qa FAIL, a missing
+  bed-clear line, or a printer lock held by another plate. `--go` takes the lock
+  (`~/.openclaw/locks/forge3d-printer.lock`), uploads, starts, and marks the items `printing`.
+- On FINISH, `bambu-watch.py` runs `finish` (items `printed`, lock freed; on FAILED they go back
+  to `ready`), prints one `task #N: ...` line per owning task for the sending session to
+  relay, and posts the same to Discord. `finish <name> --by <session>` by hand does the same.
+
+Nothing auto-sends: the owner's go per plate, with his bed-clear confirmation, stays the gate.
+The ledger is append-only (`merge=union`), so sessions can write to it at once.
+
 ## Tooling
 - **OpenSCAD**: `brew install openscad` (mac/<<MACHINE_1_ID>>) or `apt install openscad`.
+- **BOSL2** (pinned `v2.0.784`, BSD-2-Clause): `bash scripts/forge3d-setup-libs.sh` installs it
+  into OpenSCAD's user library path. `forge3d-render.sh` runs it automatically when a model or
+  `lib/*.scad` references `BOSL2/`. It is a reference and a source; our own joinery lives in
+  `lib/joinery.scad` (see `JOINERY.md`).
 - `xvfb-run` is used automatically for headless rendering when there's no display
   (cloud sessions); on a desktop it renders directly.
 - Optional: **ImageMagick** (`montage`) produces a 2×2 contact sheet per render.

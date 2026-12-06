@@ -130,7 +130,7 @@ def pulse_state(proj: dict, today: date | None = None) -> dict | None:
     """Cadence health-pulse for evergreen catchments (#712).
 
     Evergreen projects never complete, so percent-completion misrepresents them
-    (Ant 2026-06-13); they carry `pulse: {cadence, lastPulseAt}` and are judged
+    (the owner 2026-06-13); they carry `pulse: {cadence, lastPulseAt}` and are judged
     on re-assessment freshness instead. Milestone `fill` stays the health signal
     (contract §7) — this reports whether that signal is FRESH. Returns None for
     non-evergreen projects, else {state, cadence, daysSince, lastPulseAt}:

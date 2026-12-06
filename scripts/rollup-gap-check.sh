@@ -27,6 +27,10 @@
 
 set -euo pipefail
 
+# ROLLUP_UPTO pins the range end (default HEAD). close-boundary-advance.sh pins it once so a
+# slow check under load cannot chase commits that land mid-run (2026-11-30: 80+ min, never converged).
+UPTO="${ROLLUP_UPTO:-HEAD}"
+
 APPEND_TO=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -86,11 +90,11 @@ fi
 commits=()
 while IFS= read -r line; do
     [[ -n "$line" ]] && commits+=("$line")
-done < <(git log "${last_closed}..HEAD" --no-merges \
+done < <(git log "${last_closed}..${UPTO}" --no-merges \
     --invert-grep --grep='\[auto-sync\]' --format='%h %s' 2>/dev/null)
 
 if [[ ${#commits[@]} -eq 0 ]]; then
-    echo "[rollup-gap] No intentional commits in ${last_closed}..HEAD — clean."
+    echo "[rollup-gap] No intentional commits in ${last_closed}..${UPTO} — clean."
     exit 0
 fi
 
@@ -131,14 +135,14 @@ if [[ -n "$APPEND_TO" ]]; then
 
     {
         echo "## rollup-gap auto-attribution ($(date '+%Y-%m-%d %H:%M'))"
-        echo "_Commits in ${last_closed}..HEAD that no daily log referenced; captured here so the roll-up boundary does not swallow them._"
+        echo "_Commits in ${last_closed}..${UPTO} that no daily log referenced; captured here so the roll-up boundary does not swallow them._"
         printf -- '- %s\n' "${gaps[@]}"
         echo
     } >>"$RAW_FILE"
 
     {
         echo "## rollup-gap auto-attribution ($(date '+%Y-%m-%d %H:%M'))"
-        echo "_${#gaps[@]} commit(s) in ${last_closed}..HEAD captured (SHA-only, chunked, to stay inside the 60-line daily-log contract); full subjects in \`workspace/state/audits/daily-log-raw/$(basename "$APPEND_TO")\`._"
+        echo "_${#gaps[@]} commit(s) in ${last_closed}..${UPTO} captured (SHA-only, chunked, to stay inside the 60-line daily-log contract); full subjects in \`workspace/state/audits/daily-log-raw/$(basename "$APPEND_TO")\`._"
         chunk=""
         n=0
         for line in "${gaps[@]}"; do
@@ -159,7 +163,7 @@ if [[ -n "$APPEND_TO" ]]; then
     exit 0
 fi
 
-echo "[rollup-gap] WARNING: ${#gaps[@]} of ${#commits[@]} intentional commit(s) in ${last_closed}..HEAD"
+echo "[rollup-gap] WARNING: ${#gaps[@]} of ${#commits[@]} intentional commit(s) in ${last_closed}..${UPTO}"
 echo "             are NOT referenced in any daily log:"
 printf '  %s\n' "${gaps[@]}"
 echo

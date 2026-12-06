@@ -68,11 +68,29 @@ def _newer_updatedat(a, b):
 _COMPLETED_TERMINAL = {"done", "archived"}
 
 
-def _pick_task(a, b):
+def _unchanged(side, base):
+    """True when this side carries the merge-base copy of the task untouched."""
+    if base is None or side is None:
+        return False
+    return side == base or (side.get("revision") == base.get("revision")
+                            and side.get("state") == base.get("state")
+                            and side.get("updatedAt") == base.get("updatedAt"))
+
+
+def _pick_task(a, b, base=None):
     if a is None:
         return b
     if b is None:
         return a
+    # 3-way first: when only ONE side changed the task since the merge base, that side's edit
+    # wins outright. Terminal precedence below exists for the both-sides-changed race; applied to
+    # a one-sided change it silently reverted every governed reopen (correct-state done -> open)
+    # whenever a stale branch merged in. 2026-10-21: the owner's 8 calibration cards were reopened at
+    # P1 (rev 5) and four separate merges flipped them back to done rev 3.
+    if _unchanged(b, base) and not _unchanged(a, base):
+        return a
+    if _unchanged(a, base) and not _unchanged(b, base):
+        return b
     # #887: completed-terminal precedence. A task that reached done/archived on one side must
     # never be reverted to a non-terminal state by the other side — even if that side carries a
     # higher revision (a heartbeat re-stamp, a projection re-render, or a stale in-flight edit
@@ -96,7 +114,13 @@ def _is_id_collision(a, b):
     createdAt = collision. Conservative: if either createdAt is missing we can't be
     sure, so treat as the same task (normal revision merge) and never renumber."""
     ca, cb = a.get("createdAt"), b.get("createdAt")
-    return bool(ca) and bool(cb) and ca != cb
+    if not (ca and cb and ca != cb):
+        return False
+    # Same id + same title is one task re-created (a reset dropped the first create and a
+    # recovery minted it again), not two tasks. Renumbering kept the stale copy at the id and
+    # moved the real, further-along one away (14095 done -> queued, 2026-11-08).
+    ta, tb = (str(x.get("title") or "").strip().casefold() for x in (a, b))
+    return not (ta and ta == tb)
 
 
 def _next_free_id(existing):
@@ -169,8 +193,32 @@ def _converge_duplicate_tasks(tasks):
     return out
 
 
-def _merge_tasks(ours, theirs):
+def _merge_prereqs(picked, a, b, base):
+    """#8738: 3-way SET merge of the `prerequisites` edge list for a task both sides hold.
+
+    The record-level pick keeps one side whole, which would silently drop a dependency the
+    other side added (and so unblock work early). Instead: keep an edge both sides kept,
+    plus every edge either side added since base; an edge is removed only when a side
+    removed it. Order follows the picked side, then additions."""
+    la, lb = a.get("prerequisites"), b.get("prerequisites")
+    if la == lb:
+        return picked
+    sa, sb = set(la or []), set(lb or [])
+    sbase = set((base or {}).get("prerequisites") or [])
+    merged = (sa & sb & sbase) | (sa - sbase) | (sb - sbase)
+    order = list(picked.get("prerequisites") or []) + list(la or []) + list(lb or [])
+    out = dict(picked)
+    result = [p for p in dict.fromkeys(order) if p in merged]
+    if result:
+        out["prerequisites"] = result
+    else:
+        out.pop("prerequisites", None)
+    return out
+
+
+def _merge_tasks(ours, theirs, base=None):
     out = dict(ours or theirs or {})
+    bi = {t["taskId"]: t for t in (base or {}).get("tasks", []) if "taskId" in t}
     oi = {t["taskId"]: t for t in (ours or {}).get("tasks", [])}
     ti = {t["taskId"]: t for t in (theirs or {}).get("tasks", [])}
     order = list(oi)
@@ -206,7 +254,10 @@ def _merge_tasks(ours, theirs):
                 f"{keep.get('title','')[:40]!r} at {tid}, renumbered {move.get('title','')[:40]!r} "
                 f"-> {new_id} (no work dropped; #469)\n")
         else:
-            primary.append(_pick_task(a, b))
+            picked = _pick_task(a, b, bi.get(tid))
+            if a is not None and b is not None:
+                picked = _merge_prereqs(picked, a, b, bi.get(tid))
+            primary.append(picked)
     out["tasks"] = _converge_duplicate_tasks(primary + renumbered)
     if archived:
         out["archivedIds"] = sorted(archived)
@@ -276,13 +327,13 @@ def _merge_counter(ours, theirs, tasks_max=0):
 
 
 def main():
-    ours_path, theirs_path = sys.argv[2], sys.argv[3]
+    base_path, ours_path, theirs_path = sys.argv[1], sys.argv[2], sys.argv[3]
     repo_path = sys.argv[4] if len(sys.argv) > 4 else ""   # %P — repo-relative path
     ours, theirs = _load(ours_path), _load(theirs_path)
     if ours is None and theirs is None:
         return 1
     if (ours or theirs or {}).get("tasks") is not None or "tasks" in (ours or theirs or {}):
-        merged = _merge_tasks(ours, theirs)
+        merged = _merge_tasks(ours, theirs, _load(base_path))
     else:
         merged = _merge_counter(ours, theirs, _sibling_tasks_max(repo_path))
     # Match the governed writer byte-for-byte (tier1_state_io.dump_json: raw UTF-8). The default

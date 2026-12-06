@@ -176,7 +176,7 @@ def cmd_link(args) -> None:
 def regenerate_index() -> None:
     header = (
         "# Decision Records\n\n"
-        "Numbered, immutable records of *why* the system works the way it does — the rationale "
+        "Numbered, immutable records of *why* the system works the way it does: the rationale "
         "behind significant milestones, linked to the commits that implemented them.\n\n"
         "**Read [STANDARD.md](STANDARD.md) first** for what a DR is, when to create one, and how. "
         "New DRs are scaffolded with `scripts/decision-record.py new \"Title\"`. This index is "

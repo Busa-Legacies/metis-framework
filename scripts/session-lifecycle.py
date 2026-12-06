@@ -5,7 +5,7 @@ M2: Session lifecycle daemon — PAUSE-first state machine (A/A2→B, non-destru
 Reads the registry (M0), applies idle detection (M1), labels each window with its
 topic, and moves sessions between states. Called by a LaunchAgent every POLL_INTERVAL.
 
-KILL vs PAUSE (Ant 2026-07-14): "pause" ≠ "kill". By default (REAP_MODE="off") this
+KILL vs PAUSE (the owner 2026-07-14): "pause" ≠ "kill". By default (REAP_MODE="off") this
 daemon NEVER kills a session or closes a window. A long-idle session is PAUSED — left
 alive, reattachable, its window kept and labelled ⏸ — and is only ever closed by an
 explicit `tmux kill-session`. Coming back to a live, labelled window beats coming back
@@ -51,7 +51,7 @@ _DEFAULTS = {
     "RETIRE_TTL": 259200,      # 72 hr: C → D (already dead, bookkeeping)
     "NEVER_ENGAGED_TTL": 1800, # 30 min: blank spawn reap (only when REAP_MODE != "off")
     "POLL_INTERVAL": 60,
-    # KILL vs PAUSE (Ant 2026-07-14): "off" = the daemon NEVER auto-kills a session.
+    # KILL vs PAUSE (the owner 2026-07-14): "off" = the daemon NEVER auto-kills a session.
     # Long-idle sessions are PAUSED — left alive, reattachable, window kept — and are
     # only ever closed by an explicit `tmux kill-session`. Transcripts are durable
     # either way, so context is never lost. "suspend" (opt-in, needs claude-tmux.sh
@@ -320,7 +320,7 @@ def run(dry_run: bool = False, verbose: bool = False) -> None:
             except Exception:
                 return 1e9
 
-        last_human_age = _age(last_human_str)
+        _age(last_human_str)
         last_any_age = _age(last_ts_str)
         first_age = _age(first_ts_str)
 
@@ -388,7 +388,7 @@ def run(dry_run: bool = False, verbose: bool = False) -> None:
                     print(f"  {short}: B → actually busy, should be A2")
                 continue
             eff_idle = min(last_any_age, uptime)
-            # PAUSE, don't kill (Ant 2026-07-14). In the default REAP_MODE="off" a
+            # PAUSE, don't kill (the owner 2026-07-14). In the default REAP_MODE="off" a
             # long-idle session simply STAYS in B: alive, reattachable, window kept and
             # labelled ⏸ above. It is never killed and its window is never closed —
             # you only ever lose a session by an explicit `tmux kill-session`. This is

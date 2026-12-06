@@ -149,28 +149,24 @@ def apply_changes(worktree: Path, changes):
 
 def run_check(worktree: Path, check_cmd: str, timeout: int = 300):
     """Run the human-authored doneWhen check inside the worktree. exit 0 = pass.
-    Returns (passed, combined_output). Never raises — a crashed/timed-out check
-    is a fail, not an exception. The shell is the check contract (`cd x && pytest`),
-    so the hardening (#6500) is the read-only contract guard: a mutating shape is
-    refused before any shell runs."""
-    from check_policy import assert_readonly_check
-    ok, why = assert_readonly_check(check_cmd)
+    Returns (passed, evidence). Never raises — a crashed/timed-out check is a fail,
+    not an exception. Two gates: the read-only contract guard (#6500) refuses a
+    mutating or host-path shape (#13725) before any shell runs, then the check runs SANDBOXED (#13715:
+    env -i, throwaway HOME, minimal PATH) and only its rc + output sha256 come
+    back. The output text never reaches governed state, a commit, or a PR."""
+    from check_policy import assert_worktree_bound_check
+    from output_hygiene import run_check_sandboxed
+    # #13725: the check is evidence about THIS change, so it must run inside a git
+    # worktree (a .git dir or gitdir file) and may not name paths outside it.
+    if not (Path(worktree) / ".git").exists():
+        return False, f"doneWhen check refused: cwd {worktree} is not a git worktree"
+    ok, why = assert_worktree_bound_check(check_cmd)
     if not ok:
         return False, f"doneWhen check refused: {why}"
-    try:
-        r = subprocess.run(
-            check_cmd,
-            shell=True,  # noqa: S602 — policy-gated above
-            cwd=str(worktree),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        return r.returncode == 0, (r.stdout + r.stderr)
-    except subprocess.TimeoutExpired:
-        return False, f"doneWhen check timed out after {timeout}s"
-    except Exception as e:  # pragma: no cover - defensive
-        return False, f"doneWhen check errored: {e}"
+    res = run_check_sandboxed(check_cmd, worktree, timeout=timeout)
+    if res.timed_out:
+        return False, f"doneWhen check timed out after {timeout}s ({res.evidence})"
+    return res.passed, res.evidence
 
 
 def commit_worktree(worktree: Path, message: str) -> str:

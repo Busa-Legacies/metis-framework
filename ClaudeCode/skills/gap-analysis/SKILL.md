@@ -3,6 +3,8 @@ name: gap-analysis
 slug: gap-analysis
 version: 1.0.0
 description: "Read goals + task board, identify uncovered work, present a scored gap table, and mint tasks on approval (origin=collab)."
+triggers: ["gap", "uncovered", "no tasks yet", "missing tasks", "gap analysis"]
+phase: 1
 ---
 
 ## Steps
@@ -26,6 +28,9 @@ for p in json.load(sys.stdin)['projects']:
 ```
 
 Read `workspace/memory/working-context.md` for open threads that may already address a gap.
+
+Read the newest `workspace/state/audits/leanness-sweep-*.md` (if under 35 days old): its
+`shrink`/`merge`/`delete` rows are code-prune candidates for the step 4 prune table (#8768).
 
 ### 2. Compute gaps — two passes
 
@@ -64,7 +69,7 @@ Do NOT auto-mint. Bulk minting crosses the confirm threshold.
 For each approved gap:
 1. `python3 scripts/agent-work.py alloc-id` → get `#NNN`
 2. `python3 scripts/update-tier1-state.py create-task --actor claude --patch '{...}'`
-   - Set `"origin": "collab"` (agent proposed, Ant approved)
+   - Set `"origin": "collab"` (agent proposed, the owner approved)
    - Set `"originRef": "gap-analysis <YYYY-MM-DD> <source-doc>"` for strategy-doc gaps; `"gap-analysis <YYYY-MM-DD> <goal-id>"` for judgment gaps
 3. `python3 scripts/render-tier1-state.py write`
 
@@ -75,7 +80,7 @@ For each newly minted task that came from a `- [ ]` declared gap line, note the 
   • docs/consulting/consulting-business-framework.md line XX:
     - [ ] consulting-tax-assistant  →  - [#NNN] consulting-tax-assistant
 ```
-Present the diff to Ant (don't silently rewrite unless Ant says go).
+Present the diff to the owner (don't silently rewrite unless the owner says go).
 
 ### 7. Confirm
 
@@ -96,8 +101,8 @@ Present the diff to Ant (don't silently rewrite unless Ant says go).
 - **Parallel runs don't mint alone.** If another analysis (e.g. codex) is live, open with a
   coverage map, dedup candidates by slug *and intent*, and do a single merged mint — never two
   independent mints. See §5 of the standard.
-- **origin=collab** on every minted task — agent proposed from gap analysis, Ant approved the mint.
-- If a **future scheduled run** auto-mints without Ant approval, those tasks get `origin=system`.
+- **origin=collab** on every minted task — agent proposed from gap analysis, the owner approved the mint.
+- If a **future scheduled run** auto-mints without the owner approval, those tasks get `origin=system`.
 - **Warn-only gaps** (WARN lines from coverage-lint) are informational — they count toward the table but are not FAILs and do not block close.
 - Degrade gracefully: if coverage-lint.py fails, skip Pass A and run Pass B (judgment only); note the degradation.
 - Run `/gap-analysis` at the start of any strategic planning session or whenever the working-context `## Next action` says "claim next free task from free-work.py" and the board looks thin.

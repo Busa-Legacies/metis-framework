@@ -20,12 +20,21 @@ green() { printf '\033[32m%s\033[0m\n' "$1"; }
 
 # --- sandbox: a self-contained fake $HOME with a repo + bare origin -------------
 make_sandbox() {
-  SBX=$(mktemp -d)
+  # An inherited GIT_DIR, a failed mktemp or a failed clone must never leave the fixture running in
+  # the real repo: on 2026-12-02 it committed "seed" to main and stubbed the push gate on origin.
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+  SBX=$(mktemp -d) && [ -d "$SBX" ] || { echo "FATAL: no sandbox dir" >&2; exit 1; }
+  SBX=$(cd "$SBX" && pwd -P)
   export SBX
   mkdir -p "$SBX/.openclaw/logs" "$SBX/.openclaw/locks"
   git init -q --bare "$SBX/origin.git"
   git clone -q "$SBX/origin.git" "$SBX/Ant-openclaw-framework" 2>/dev/null
-  cd "$SBX/Ant-openclaw-framework"
+  cd "$SBX/Ant-openclaw-framework" || { echo "FATAL: sandbox clone failed" >&2; exit 1; }
+  [ "$(git rev-parse --show-toplevel)" = "$SBX/Ant-openclaw-framework" ] ||
+    { echo "FATAL: not inside the sandbox repo" >&2; exit 1; }
+  # The global core.hooksPath (~/.claude/git-hooks) would run the machine's external-remote secrets
+  # guard copy on every sandbox push; test only the hooks the case mirrors into .git/hooks.
+  git config core.hooksPath .git/hooks
   git config user.email "test@test"; git config user.name "test"
   git config commit.gpgsign false
   # seed the protected paths so deletion guards have something to delete
@@ -107,6 +116,7 @@ teardown() { cd /; rm -rf "$SBX"; }
 run_sync() { HOME="$SBX" METIS_HOME="$SBX/Ant-openclaw-framework" \
   OPENCLAW_SPLIT_LANES="${TEST_SPLIT:-0}" OPENCLAW_SYNC_MACHINE="${TEST_MACHINE:-testbox}" \
   METIS_AI_MERGE="${TEST_AI_MERGE:-0}" \
+  OPENCLAW_EDIT_FILE_TTL="${TEST_EDIT_FILE_TTL:-0}" \
   OPENCLAW_HEAL_FORWARD_NODE="${TEST_HEAL_NODE:-definitely-not-this-host}" \
   "$CANONICAL" >/dev/null 2>&1; echo $?; }
 log_has()  { grep -q "$1" "$LOG" 2>/dev/null; }
@@ -196,10 +206,17 @@ make_sandbox
 # both sides start with 6 tracked SOURCE files
 for i in 1 2 3 4 5 6; do printf 'export const x%s = %s\n' "$i" "$i" > "src$i.ts"; done
 git add -A; git commit -qm "add source"; git push -q origin HEAD:main
-# another machine deletes ALL of them and pushes — the cross-session clobber
+# another machine pushes a MERGE whose tree omits all six, with no commit that deleted them — the
+# 2026-06-09 cross-session clobber shape. (A plain `git rm` commit is a deliberate delete and is
+# attributed since #8060; see the next scenario.)
 git clone -q "$SBX/origin.git" "$SBX/clobber" 2>/dev/null
 ( cd "$SBX/clobber"; git config user.email t@t; git config user.name t; git config commit.gpgsign false
-  git rm -q src1.ts src2.ts src3.ts src4.ts src5.ts src6.ts; git commit -qm "clobber"; git push -q origin HEAD:main ) 2>/dev/null
+  BASE=$(git rev-parse HEAD)
+  git checkout -q -b pmod; printf 'other\n' >> file3.txt; git commit -qam "peer unrelated mod"; CMOD=$(git rev-parse HEAD)
+  git checkout -q main
+  BADTREE=$(git ls-tree HEAD | grep -v 'src[1-6].ts' | git mktree)
+  git reset -q --hard "$(git commit-tree "$BADTREE" -p "$BASE" -p "$CMOD" -m "divergent-chain merge (clobbers src*.ts)")"
+  git push -q origin HEAD:main ) 2>/dev/null
 # local makes an unrelated change so the daemon commits, then pulls the clobber merge
 printf 'local note\n' >> file1.txt
 PRE_LOCAL=$(git rev-parse HEAD)
@@ -231,6 +248,22 @@ ec=$(run_sync)
 log_has "suspected cross-session clobber" && r=1 || r=0; check "T-SYNC-11 8 governed-state deletions do NOT trip the source guard" "$r"
 log_has "sync complete" && r=0 || r=1; check "T-SYNC-11 the governed-state cleanup syncs through" "$r"
 [ "$ec" = "0" ] && r=0 || r=1; check "T-SYNC-11 governed-state cleanup exits 0 (node not reset)" "$r"
+teardown
+
+echo "=== #8060 T-SYNC-11: a DELIBERATE bulk delete (non-merge delete commit) is attributed, not refused ==="
+# On 2026-08-06 a deliberate 93-file deletion reset every node on every tick: T-SYNC-11 counted
+# deletions with no attribution. A path a non-merge commit in the pulled range deleted is a decision.
+make_sandbox
+for i in 1 2 3 4 5 6 7 8; do printf 'export const z%s = %s\n' "$i" "$i" > "old$i.ts"; done
+git add -A; git commit -qm "add 8 source files"; git push -q origin HEAD:main
+git clone -q "$SBX/origin.git" "$SBX/peerdel8060" 2>/dev/null
+( cd "$SBX/peerdel8060"; git config user.email t@t; git config user.name t; git config commit.gpgsign false
+  git rm -q old*.ts; git commit -qm "retire the old* module (deliberate)"; git push -q origin HEAD:main ) 2>/dev/null
+printf 'note\n' >> file2.txt
+ec=$(run_sync)
+log_has "suspected cross-session clobber" && r=1 || r=0; check "#8060 attributed 8-file delete does NOT trip T-SYNC-11" "$r"
+[ "$ec" = "0" ] && r=0 || r=1; check "#8060 attributed bulk delete tick exits 0 (node not reset)" "$r"
+[ -f old1.ts ] && r=1 || r=0; check "#8060 the deliberate delete landed locally" "$r"
 teardown
 
 echo "=== T-SYNC-11: a small (<=LIMIT) legit source deletion still syncs (no false trip) ==="
@@ -598,6 +631,35 @@ check "source still dirty in working tree after the split tick" "$r"
 unset TEST_SPLIT TEST_MACHINE
 teardown
 
+echo "=== SPLIT-3b (#8935): audits + lane output stay OUT of the autosync snapshot by default ==="
+make_sandbox
+printf 'source edit\n' >> file1.txt                  # tracked SOURCE edit drives the tick
+mkdir -p docs/process/audits docs/process/lane-outputs
+printf 'audit body\n' > docs/process/audits/2026-10-14-endpoints.md
+printf 'lane body\n' > docs/process/lane-outputs/2026-10-14-brief.md
+ec=$(TEST_SPLIT=1 TEST_MACHINE=<<MACHINE_1_ID>>; run_sync)
+git show autosync/<<MACHINE_1_ID>>:file1.txt 2>/dev/null | grep -q "source edit" && r=0 || r=1
+check "ordinary source still captured on autosync/<<MACHINE_1_ID>>" "$r"
+git cat-file -e autosync/<<MACHINE_1_ID>>:docs/process/audits/2026-10-14-endpoints.md 2>/dev/null && r=1 || r=0
+check "docs/process/audits absent from the snapshot" "$r"
+git cat-file -e autosync/<<MACHINE_1_ID>>:docs/process/lane-outputs/2026-10-14-brief.md 2>/dev/null && r=1 || r=0
+check "docs/process/lane-outputs absent from the snapshot" "$r"
+[ -f docs/process/audits/2026-10-14-endpoints.md ] && r=0 || r=1
+check "excluded files left in place in the working tree" "$r"
+unset TEST_SPLIT TEST_MACHINE
+teardown
+
+echo "=== SPLIT-3c (#8935): OPENCLAW_SNAPSHOT_SENSITIVE_EXCLUDE=0 restores the old snapshot scope ==="
+make_sandbox
+printf 'source edit\n' >> file1.txt
+mkdir -p docs/process/audits
+printf 'audit body\n' > docs/process/audits/2026-10-14-endpoints.md
+ec=$(TEST_SPLIT=1 TEST_MACHINE=<<MACHINE_1_ID>>; OPENCLAW_SNAPSHOT_SENSITIVE_EXCLUDE=0 run_sync)
+git cat-file -e autosync/<<MACHINE_1_ID>>:docs/process/audits/2026-10-14-endpoints.md 2>/dev/null && r=0 || r=1
+check "kill-switch puts audits back in the snapshot" "$r"
+unset TEST_SPLIT TEST_MACHINE
+teardown
+
 echo "=== SPLIT-4 (#234): kill-switch (SPLIT=0) → legacy blanket-add puts source on main ==="
 make_sandbox
 printf 'source edit\n' >> file3.txt
@@ -771,6 +833,9 @@ make_sandbox
 : > .git/HEAD.lock
 touch -t 202001010000 .git/HEAD.lock      # old enough to clear the grace floor...
 sleep 300 < .git/HEAD.lock & holder=$!     # ...but a live process holds an fd on it
+# #12505: the child opens the fd after fork; under heavy load the tick could otherwise look
+# before it exists. Wait (up to 10s) until lsof sees the holder, so the case tests the guard.
+for _ in $(seq 1 100); do lsof .git/HEAD.lock 2>/dev/null | awk 'NR>1{print $2}' | grep -qx "$holder" && break; sleep 0.1; done
 run_sync >/dev/null
 log_has "HEAD.lock held by live pid" && r=0 || r=1
 check "daemon does NOT steal an old lock a live process still holds" "$r"
@@ -779,6 +844,49 @@ check "live-held HEAD.lock is preserved" "$r"
 kill "$holder" 2>/dev/null
 rm -f .git/HEAD.lock
 teardown
+
+# #12505: lsof exits 1 both for "no holder" and for "failed" (stat timeout under load, missing from
+# PATH -> 127). An empty answer from a FAILED lsof proves nothing, so a lock past the normal 60s grace
+# but inside the no-proof grace (600s) must survive. A stub lsof that fails on stderr stands in.
+LSOF_FAIL_STUB=$(mktemp -d)
+printf '#!/bin/sh\necho "lsof: WARNING: can'"'"'t stat() file: timed out" >&2\nexit 1\n' > "$LSOF_FAIL_STUB/lsof"
+chmod +x "$LSOF_FAIL_STUB/lsof"
+age_lock() { python3 -c 'import os,sys,time; t=time.time()-int(sys.argv[2]); os.utime(sys.argv[1],(t,t))' "$1" "$2"; }
+
+echo "=== #12505: a failing lsof does not license stealing a 5-minute-old HEAD.lock ==="
+make_sandbox
+: > .git/HEAD.lock
+age_lock .git/HEAD.lock 300               # past the 60s grace, inside the 600s no-proof grace
+printf 'tick\n' >> file1.txt
+PATH="$LSOF_FAIL_STUB:$PATH" run_sync >/dev/null
+[ -f .git/HEAD.lock ] && r=0 || r=1
+check "HEAD.lock survives when lsof failed (no proof it is ownerless)" "$r"
+log_has "lsof could not answer" && r=0 || r=1
+check "daemon logs that lsof could not answer for HEAD.lock" "$r"
+rm -f .git/HEAD.lock
+teardown
+
+echo "=== #12505: a failing lsof does not license stealing a 5-minute-old index.lock ==="
+make_sandbox
+: > .git/index.lock
+age_lock .git/index.lock 300
+printf 'tick\n' >> file1.txt
+PATH="$LSOF_FAIL_STUB:$PATH" run_sync >/dev/null
+[ -f .git/index.lock ] && r=0 || r=1
+check "index.lock survives when lsof failed (no proof it is ownerless)" "$r"
+rm -f .git/index.lock
+teardown
+
+echo "=== #12505: a failing lsof still reclaims a lock past the no-proof grace ==="
+make_sandbox
+: > .git/HEAD.lock
+touch -t 202001010000 .git/HEAD.lock
+printf 'tick\n' >> file1.txt
+PATH="$LSOF_FAIL_STUB:$PATH" run_sync >/dev/null
+[ ! -f .git/HEAD.lock ] && r=0 || r=1
+check "an ancient HEAD.lock is still reclaimed when lsof fails (mtime is enough at 600s+)" "$r"
+teardown
+rm -rf "$LSOF_FAIL_STUB"
 
 echo "=== #886 defer: fresh edit-marker + uncommitted (excluded) working edits -> DEFER, no stash ==="
 make_sandbox
@@ -796,18 +904,34 @@ echo "=== #886 defer: STALE marker + same dirty tree -> proceeds (no defer) ==="
 make_sandbox
 mkdir -p workspace/lanes
 printf 'in-flight work\n' > workspace/lanes/wip.txt
+touch -t 202001010000 workspace/lanes/wip.txt             # edit itself is old too (13910 file-age check)
 touch -t 202001010000 "$SBX/.openclaw/session-editing" # ancient mtime -> stale (age >> TTL)
 run_sync >/dev/null
 log_has "deferring stash/pull" && r=1 || r=0; check "stale marker -> daemon does NOT defer" "$r"
 teardown
 
-echo "=== #886 defer: NO marker + dirty tree -> proceeds (no defer) ==="
+echo "=== #886 defer: NO marker + old dirty tree -> proceeds (no defer) ==="
 make_sandbox
 mkdir -p workspace/lanes
 printf 'in-flight work\n' > workspace/lanes/wip.txt
+touch -t 202001010000 workspace/lanes/wip.txt
 rm -f "$SBX/.openclaw/session-editing"
 run_sync >/dev/null
 log_has "deferring stash/pull" && r=1 || r=0; check "no marker -> daemon does NOT defer" "$r"
+teardown
+
+echo "=== 13910: NO marker + a source file written moments ago -> DEFER (any writer, not just Edit/Write) ==="
+# A shell heredoc, a lane or a scheduled job never touches the session-editing marker. Their fresh
+# uncommitted files were swept into a pre-pull stash about 3 times a day (78 in 30 days to 2026-11-04).
+make_sandbox
+mkdir -p workspace/lanes
+printf 'written by a shell edit\n' > workspace/lanes/wip.txt
+rm -f "$SBX/.openclaw/session-editing"
+ec=$(TEST_EDIT_FILE_TTL=900 run_sync)
+log_has "deferring stash/pull" && r=0 || r=1;  check "13910 fresh dirty source with no marker -> defers" "$r"
+log_has "recently modified" && r=0 || r=1;     check "13910 the log names the file-age reason" "$r"
+log_has "stashed .* file" && r=1 || r=0;       check "13910 the fresh file was NOT stashed" "$r"
+[ "$ec" = "0" ] && r=0 || r=1;                 check "13910 defer is a benign skip (exit 0)" "$r"
 teardown
 
 echo "=== #886b: the defer CEILING forces a reconcile past MAX_DRIFT (anti-starvation) ==="
@@ -840,7 +964,9 @@ git clone -q "$SBX/origin.git" "$SBX/peer886b" 2>/dev/null
   printf 'p1\n' >> file3.txt; git commit -qam p886c
   printf 'p2\n' >> file3.txt; git commit -qam p886d
   git push -q origin HEAD:main ) 2>/dev/null
-ec=$(OPENCLAW_SYNC_MAX_DRIFT=99 run_sync)
+# OPENCLAW_SYNC_NOSTASH_PULL=0: this tree (peer edits file3, in-flight work in wip.txt) is disjoint, so
+# #886d would now pull without a stash instead of deferring. This case tests the defer branch itself.
+ec=$(OPENCLAW_SYNC_NOSTASH_PULL=0 OPENCLAW_SYNC_MAX_DRIFT=99 run_sync)
 log_has "deferring stash/pull" && r=0 || r=1; check "#886b below the ceiling the identical tree defers" "$r"
 log_has "defer CEILING hit" && r=1 || r=0; check "#886b below the ceiling no ceiling message" "$r"
 teardown
@@ -1003,6 +1129,168 @@ ec=$(TEST_HEAL_NODE="definitely-not-this-host" run_sync)
 log_has "SILENTLY dropped" && r=0 || r=1; check "#4861 non-designated node still REFUSES the drop" "$r"
 [ "$ec" = "1" ] && r=0 || r=1; check "#4861 non-designated node exits 1 (waits for the heal via origin, no auto-mutation)" "$r"
 { [ -f victim.ts ] && grep -q KEEPME victim.ts; } && r=0 || r=1; check "#4861 non-designated node reset-restored victim.ts locally (unchanged behavior)" "$r"
+teardown
+
+echo "=== #8060: heal-forward of a BLOCK drop is surgical (the peer's edit to the same file survives) ==="
+# The audit emits block drops as <path><TAB>(reason). heal_forward_drops read that whole line as a
+# path, found "no pre-drop content", and the record was unhealable. And a whole-file restore would be
+# WRONG here: victim.ts also carries the peer's 5 legitimate new lines.
+make_sandbox
+for i in $(seq 1 60); do printf 'export const keep%s = %s\n' "$i" "$i"; done > victim.ts
+git add victim.ts; git commit -qm "add 60-line victim.ts"; git push -q origin HEAD:main
+git clone -q "$SBX/origin.git" "$SBX/peerblk" 2>/dev/null
+( cd "$SBX/peerblk"; git config user.email t@t; git config user.name t; git config commit.gpgsign false
+  git checkout -q -b pmod
+  for i in 1 2 3 4 5; do printf 'export const peer%s = %s\n' "$i" "$i" >> victim.ts; done
+  git commit -qam "peer adds 5 lines to victim.ts"
+  git checkout -q main
+  git merge -q --no-ff --no-commit pmod
+  { head -4 victim.ts; tail -n +55 victim.ts; } > v.tmp && mv v.tmp victim.ts    # merge artifact: lines 5-54 gone
+  git add victim.ts; git commit -qm "[auto-sync] merge (silently drops a 50-line block of victim.ts)"
+  git push -q origin HEAD:main ) 2>/dev/null
+printf 'local note\n' >> file1.txt
+ec=$(TEST_HEAL_NODE="$(hostname -s)" run_sync)
+log_has "HEAL-FORWARD" && r=0 || r=1; check "#8060 designated node heals a published BLOCK drop" "$r"
+[ "$ec" = "0" ] && r=0 || r=1; check "#8060 block heal tick exits 0" "$r"
+git fetch -q origin 2>/dev/null
+healed=$(git show origin/main:victim.ts 2>/dev/null)
+printf '%s\n' "$healed" | grep -qx 'export const keep30 = 30' && r=0 || r=1; check "#8060 the dropped block is back on origin/main" "$r"
+printf '%s\n' "$healed" | grep -qx 'export const peer3 = 3' && r=0 || r=1; check "#8060 the peer's 5 new lines survived the heal (surgical, not a whole-file revert)" "$r"
+[ "$(printf '%s\n' "$healed" | grep -c .)" = "65" ] && r=0 || r=1; check "#8060 healed victim.ts is exactly 60 + 5 lines" "$r"
+teardown
+
+echo "=== #8060: a governed-state REGRESSION is healed by the merge driver (higher revision restored) ==="
+make_sandbox
+cp "$SCRIPT_DIR/merge-taskstate.py" scripts/merge-taskstate.py
+mkdir -p docs/process/state
+printf 'docs/process/state/tasks.json merge=taskstate\n' > .gitattributes
+printf '{"tasks":[{"taskId":"#1","revision":3,"title":"keep me at r3"}]}\n' > docs/process/state/tasks.json
+git add -A; git commit -qm "seed tasks.json at r3"; git push -q origin HEAD:main
+git clone -q "$SBX/origin.git" "$SBX/peerts" 2>/dev/null
+( cd "$SBX/peerts"; git config user.email t@t; git config user.name t; git config commit.gpgsign false
+  git checkout -q -b pmod; printf 'other\n' >> file3.txt; git commit -qam "peer unrelated mod"
+  git checkout -q main; git merge -q --no-ff --no-commit pmod
+  printf '{"tasks":[{"taskId":"#1","revision":2,"title":"stale r2"},{"taskId":"#2","revision":1,"title":"peer new task"}]}\n' > docs/process/state/tasks.json
+  git add -A; git commit -qm "[auto-sync] merge (regresses #1 to r2)"; git push -q origin HEAD:main ) 2>/dev/null
+printf 'local note\n' >> file1.txt
+ec=$(TEST_HEAL_NODE="$(hostname -s)" run_sync)
+[ "$ec" = "0" ] && r=0 || r=1; check "#8060 taskstate regression heal tick exits 0" "$r"
+git fetch -q origin 2>/dev/null
+ts=$(git show origin/main:docs/process/state/tasks.json 2>/dev/null)
+python3 -c 'import json,sys; t={x["taskId"]:x["revision"] for x in json.loads(sys.argv[1])["tasks"]}; sys.exit(0 if t.get("#1")==3 and t.get("#2")==1 else 1)' "$ts" 2>/dev/null && r=0 || r=1
+check "#8060 heal restored #1 at r3 AND kept the peer's new #2" "$r"
+teardown
+
+echo "=== #14445: a twin the taskstate driver FOLDS into a survivor (dedupedFrom) is merged, not lost ==="
+# The driver's same-task dedup (#1274) folds ids sharing createdAt+title into the lowest id and
+# lists them in the survivor's dedupedFrom. The drop audit only asked "did a taskId vanish", so
+# it refused every merge that folded a twin present on both sides, reset to pre-pull, and the
+# next tick folded again. <<MACHINE_1_ID>> held 68 commits on 2026-11-09 ("2 task(s) vanished: #14281, #14282").
+make_sandbox
+cp "$SCRIPT_DIR/merge-taskstate.py" scripts/merge-taskstate.py
+mkdir -p docs/process/state
+printf 'docs/process/state/tasks.json merge=taskstate\n' > .gitattributes
+TWA='"createdAt":"2026-11-09T09:00:00Z","title":"twin"'
+printf '{"tasks":[{"taskId":"#1","revision":5,%s},{"taskId":"#2","revision":7,%s},{"taskId":"#3","revision":1,"title":"peer edits"},{"taskId":"#4","revision":1,"title":"local edits"}]}\n' "$TWA" "$TWA" > docs/process/state/tasks.json
+git add -A; git commit -qm "seed tasks.json with a twin pair"; git push -q origin HEAD:main
+git clone -q "$SBX/origin.git" "$SBX/peertw" 2>/dev/null
+( cd "$SBX/peertw" || exit 1; git config user.email t@t; git config user.name t; git config commit.gpgsign false
+  sed 's/"#3","revision":1/"#3","revision":2/' docs/process/state/tasks.json > t.tmp && mv t.tmp docs/process/state/tasks.json
+  git commit -qam "peer bumps #3"; git push -q origin HEAD:main ) 2>/dev/null
+# A COMMITTED local edit, so the pull is a real merge the audit sees. An uncommitted one is
+# stashed, the pull fast-forwards, and the fold happens in the stash pop where no audit runs.
+sed 's/"#4","revision":1/"#4","revision":2/' docs/process/state/tasks.json > t.tmp && mv t.tmp docs/process/state/tasks.json
+git commit -qam "local bumps #4"
+printf 'local note\n' >> file1.txt
+ec=$(run_sync)
+[ "$ec" = "0" ] && r=0 || r=1; check "#14445 twin-fold merge tick exits 0" "$r"
+log_has "SILENTLY dropped" && r=1 || r=0; check "#14445 a dedupedFrom fold is not reported as a silent drop" "$r"
+git fetch -q origin 2>/dev/null
+ts=$(git show origin/main:docs/process/state/tasks.json 2>/dev/null)
+python3 -c 'import json,sys; t={x["taskId"]:x for x in json.loads(sys.argv[1])["tasks"]}; sys.exit(0 if "#2" not in t and t["#1"]["revision"]==7 and t["#1"].get("dedupedFrom")==["#2"] and t["#3"]["revision"]==2 and t["#4"]["revision"]==2 else 1)' "$ts" 2>/dev/null && r=0 || r=1
+check "#14445 origin has the fold (#2 into #1 at r7) plus both sides' edits" "$r"
+teardown
+
+echo "=== #14445: the taskstate audit still refuses a real loss or a fold that loses revisions ==="
+make_sandbox
+mkdir -p docs/process/state
+. scripts/lib/sync-drop-audit.sh
+TWA='"createdAt":"2026-11-09T09:00:00Z","title":"twin"'
+ts_commit() { printf '%s\n' "$1" > docs/process/state/tasks.json; git add docs/process/state/tasks.json; git commit -qm "$2"; git rev-parse HEAD; }
+PRE=$(ts_commit "{\"tasks\":[{\"taskId\":\"#1\",\"revision\":3,$TWA},{\"taskId\":\"#2\",\"revision\":7,$TWA},{\"taskId\":\"#5\",\"revision\":2}]}" pre)
+H_OK=$(ts_commit "{\"tasks\":[{\"taskId\":\"#1\",\"revision\":7,\"dedupedFrom\":[\"#2\"],$TWA},{\"taskId\":\"#5\",\"revision\":2}]}" fold-ok)
+H_BEHIND=$(ts_commit "{\"tasks\":[{\"taskId\":\"#1\",\"revision\":3,\"dedupedFrom\":[\"#2\"],$TWA},{\"taskId\":\"#5\",\"revision\":2}]}" fold-behind)
+H_LOST=$(ts_commit "{\"tasks\":[{\"taskId\":\"#1\",\"revision\":7,\"dedupedFrom\":[\"#2\"],$TWA}]}" real-loss)
+H_CLAIM=$(ts_commit "{\"tasks\":[{\"taskId\":\"#1\",\"revision\":7,\"dedupedFrom\":[\"#2\",\"#5\"],$TWA}]}" false-claim)
+why=$(_sda_taskstate_regression "$PRE" "$H_OK" docs/process/state/tasks.json); rc=$?
+[ "$rc" = "0" ] && r=0 || r=1; check "#14445 audit: fold into a survivor at >= the twin's revision is honoured (got rc=$rc: $why)" "$r"
+why=$(_sda_taskstate_regression "$PRE" "$H_BEHIND" docs/process/state/tasks.json); rc=$?
+[ "$rc" = "1" ] && r=0 || r=1; check "#14445 audit: fold into a survivor BEHIND the twin's revision is refused" "$r"
+why=$(_sda_taskstate_regression "$PRE" "$H_LOST" docs/process/state/tasks.json); rc=$?
+{ [ "$rc" = "1" ] && printf '%s' "$why" | grep -q '#5'; } && r=0 || r=1; check "#14445 audit: a task with no fold record still counts as vanished" "$r"
+why=$(_sda_taskstate_regression "$PRE" "$H_CLAIM" docs/process/state/tasks.json); rc=$?
+{ [ "$rc" = "1" ] && printf '%s' "$why" | grep -q '#5'; } && r=0 || r=1; check "#14445 audit: a fold claim on a task that is not a twin (different createdAt) is refused" "$r"
+teardown
+
+echo "=== #14445: the stash-to-pop window is marked for writers during the pull and cleared after ==="
+# fleet-session-publish.py skips its rewrite while $LOCK_DIR/git-sync.pulling exists; a rewrite in
+# that window made git refuse the merge ("Entry ... not uptodate") and stranded 98 commits on <<MACHINE_1_ID>>.
+make_sandbox
+mkdir -p workspace/lanes
+printf 'base\n' > workspace/lanes/work.txt
+git add -A; git commit -qm "add lane file"; git push -q origin HEAD:main
+git clone -q "$SBX/origin.git" "$SBX/pusherpw" 2>/dev/null
+( cd "$SBX/pusherpw"; git config user.email t@t; git config user.name t; git config commit.gpgsign false
+  printf 'origin\n' > other.txt; git add other.txt; git commit -qm opw; git push -q origin HEAD:main ) 2>/dev/null
+printf 'local-lane\n' > workspace/lanes/work.txt   # excluded from the commit, so it is stashed
+printf 'tick\n' >> file1.txt
+# post-merge runs inside the pull: record whether the window mark was present at that moment
+mkdir -p .git/hooks
+printf '#!/bin/sh\n[ -f "%s/.openclaw/locks/git-sync.pulling" ] && echo set > "%s/pw-seen" || echo unset > "%s/pw-seen"\n' "$SBX" "$SBX" "$SBX" > .git/hooks/post-merge
+chmod +x .git/hooks/post-merge
+ec=$(run_sync)
+[ "$(cat "$SBX/pw-seen" 2>/dev/null)" = "set" ] && r=0 || r=1; check "#14445 window mark present while the pull merges (got: $(cat "$SBX/pw-seen" 2>/dev/null || echo no-hook-run))" "$r"
+[ ! -e "$SBX/.openclaw/locks/git-sync.pulling" ] && r=0 || r=1; check "#14445 window mark cleared after the tick (exit $ec)" "$r"
+teardown
+
+echo "=== #8060: a PARTIAL heal is never pushed (one unhealable record aborts the whole heal) ==="
+# Before: the whole-file record restored, restored>0 returned success, the tick pushed, and the
+# unhealable block record sat permanently on main with the page suppressed (healed:<sha> written).
+make_sandbox
+mkdir -p docs/process/state
+printf 'docs/process/state/tasks.json merge=taskstate\n' > .gitattributes   # NO driver registered → unhealable
+printf '{"tasks":[{"taskId":"#1","revision":3}]}\n' > docs/process/state/tasks.json
+printf 'export const KEEPME = 1\n' > victim.ts
+git add -A; git commit -qm "seed"; git push -q origin HEAD:main
+git clone -q "$SBX/origin.git" "$SBX/peerpart" 2>/dev/null
+( cd "$SBX/peerpart"; git config user.email t@t; git config user.name t; git config commit.gpgsign false
+  git checkout -q -b pmod; printf 'other\n' >> file3.txt; git commit -qam "peer unrelated mod"
+  git checkout -q main; git merge -q --no-ff --no-commit pmod
+  git rm -q victim.ts
+  printf '{"tasks":[{"taskId":"#1","revision":2}]}\n' > docs/process/state/tasks.json
+  git add -A; git commit -qm "[auto-sync] merge (drops victim.ts AND regresses #1)"; git push -q origin HEAD:main ) 2>/dev/null
+PUBLISHED=$(git ls-remote "$SBX/origin.git" refs/heads/main | cut -f1)
+printf 'local note\n' >> file1.txt
+ec=$(TEST_HEAL_NODE="$(hostname -s)" run_sync)
+[ "$ec" = "1" ] && r=0 || r=1; check "#8060 partial heal refuses (exit 1)" "$r"
+log_has "heal-forward ABORTED" && r=0 || r=1; check "#8060 the unhealable record aborts the heal" "$r"
+[ "$(git ls-remote "$SBX/origin.git" refs/heads/main | cut -f1)" = "$PUBLISHED" ] && r=0 || r=1; check "#8060 NOTHING was pushed (origin/main unchanged)" "$r"
+grep -q '^healed:' "$SBX/.openclaw/locks/git-sync.dropguard" 2>/dev/null && r=1 || r=0; check "#8060 no healed:<sha> marker for a partial heal" "$r"
+grep -q 'HEAL-FORWARD' "$ALERTS" 2>/dev/null && r=1 || r=0; check "#8060 no heal-forward page (the refuse page goes out instead)" "$r"
+grep -q 'BLOCKED a silent' "$ALERTS" 2>/dev/null && r=0 || r=1; check "#8060 the refusal pages" "$r"
+teardown
+
+echo "=== #8060: an unhealable PUBLISHED drop is accepted after N refusals, with one page ==="
+make_sandbox
+build_published_drop peeraccept
+ec1=$(OPENCLAW_SYNC_DROP_ACCEPT_TICKS=2 run_sync)
+ec2=$(OPENCLAW_SYNC_DROP_ACCEPT_TICKS=2 run_sync)
+[ "$ec1" = "1" ] && r=0 || r=1; check "#8060 refusal 1 of 2 still refuses" "$r"
+[ "$ec2" = "0" ] && r=0 || r=1; check "#8060 refusal 2 of 2 accepts the published tree (exit 0)" "$r"
+git fetch -q origin 2>/dev/null
+git merge-base --is-ancestor origin/main HEAD 2>/dev/null && r=0 || r=1; check "#8060 the node is receiving main again" "$r"
+[ "$(grep -c 'ACCEPTED an unhealable' "$ALERTS" 2>/dev/null || echo 0)" = "1" ] && r=0 || r=1; check "#8060 acceptance pages exactly once" "$r"
+grep -q 'silent-drop block CLEARED' "$ALERTS" 2>/dev/null && r=1 || r=0; check "#8060 an accepted drop is never paged as CLEARED" "$r"
 teardown
 
 # ================================================================================
@@ -1330,7 +1618,9 @@ printf 'bump\n' >> workspace/state/OPEN_TASKS.md; git commit -qam "[auto-sync] s
 printf 'in-flight\n' >> file1.txt                  # dirty SOURCE -> the defer branch
 touch "$SBX/.openclaw/session-editing"             # fresh edit marker
 BEFORE=$(git -C "$SBX/origin.git" rev-parse main)
-ec=$(export GATE_STUB_RC=1 TEST_SPLIT=1; run_sync)
+# OPENCLAW_SYNC_NOSTASH_PULL=0 keeps this tick on the #886 defer branch it tests; with ahead=1 the
+# #886d no-stash pull would otherwise take it (#886d has its own suite: tests/test-886d-nostash-pull-during-edits.sh).
+ec=$(export GATE_STUB_RC=1 TEST_SPLIT=1 OPENCLAW_SYNC_NOSTASH_PULL=0; run_sync)
 AFTER=$(git -C "$SBX/origin.git" rev-parse main)
 log_has "NOT pushing ungated" && r=0 || r=1;       check "RED gate -> #886c(A) refuses the ungated ff-push" "$r"
 [ "$BEFORE" = "$AFTER" ] && r=0 || r=1;            check "origin/main unchanged by the RED active-edit tick" "$r"

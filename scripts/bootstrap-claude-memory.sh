@@ -103,7 +103,7 @@ link_file() {
 }
 
 # 1. Per-project memory dir — path is machine-specific, so encode it the way
-#    Claude Code does: replace every / with -  ($HOME -> -Users-Ant)
+#    Claude Code does: replace every / with -  ($HOME -> -Users-the owner)
 PROJECT_DIR="${1:-$HOME}"
 PROJECT_DIR="${PROJECT_DIR%/}"  # strip trailing slash for consistent encoding
 ENCODED_PATH=$(echo "$PROJECT_DIR" | sed 's/\//-/g')
@@ -286,7 +286,7 @@ fi
 #    (incl. post-merge) so it self-heals after a pull strips .git/hooks.
 PRE_COMMIT="$GIT_HOOKS_DIR/pre-commit"
 if [[ -d "$GIT_HOOKS_DIR" ]]; then
-    if [[ ! -f "$PRE_COMMIT" ]] || ! grep -q 'pre-commit-conflict-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-path-replica-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-bash32-portability-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-fileclaim-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-governed-branch-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-memory-domain-tag-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-index-sweep-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-state-driver-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-suite-coverage-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-projection-drift-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-safe-area-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-door-route-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'opensrc-leak-scan' "$PRE_COMMIT" 2>/dev/null; then
+    if [[ ! -f "$PRE_COMMIT" ]] || ! grep -q 'pre-commit-conflict-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-path-replica-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-bash32-portability-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-fileclaim-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-governed-branch-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-memory-domain-tag-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-index-sweep-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-state-driver-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-suite-coverage-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-projection-drift-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-safe-area-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-door-route-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-research-source-guard' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'opensrc-leak-scan' "$PRE_COMMIT" 2>/dev/null || ! grep -q 'pre-commit-money-guard' "$PRE_COMMIT" 2>/dev/null; then
         cat > "$PRE_COMMIT" << 'HOOKEOF'
 #!/usr/bin/env bash
 # Auto-installed by bootstrap-claude-memory.sh (#058, #076, #264, #3420)
@@ -329,11 +329,17 @@ bash "$ROOT/scripts/git-hooks/pre-commit-safe-area-guard.sh" || exit 1
 # paths only. Scoped to staged Caddyfiles; fails open; daemon-exempt (OPENCLAW_GIT_SYNC=1);
 # escape OPENCLAW_ALLOW_DOOR_PREFIX=1.
 bash "$ROOT/scripts/git-hooks/pre-commit-door-route-guard.sh" || exit 1
+# Research source guard (#8763): a new research doc (docs/research/*.md) needs a current
+# source-check PASS stamp (every citation path/URL-checked AND arbiter-confirmed). Offline stamp
+# check; fails open; daemon-exempt; escape OPENCLAW_ALLOW_UNSOURCED_RESEARCH=1. Skips when absent.
+[ -f "$ROOT/scripts/git-hooks/pre-commit-research-source-guard.sh" ] && { bash "$ROOT/scripts/git-hooks/pre-commit-research-source-guard.sh" || exit 1; }
 # Opensrc leak scan (#303): a staged file the public framework export ships
 # (config/opensrc-allowlist.txt) may not carry a personal detail that survives the export
 # scrubs. Fails open; daemon-exempt (OPENCLAW_GIT_SYNC=1); escape OPENCLAW_ALLOW_OPENSRC_LEAK=1.
 # Older branches/worktrees predate the scan: skip when the script is absent, never block.
 [ -f "$ROOT/scripts/opensrc-leak-scan.py" ] && { python3 "$ROOT/scripts/opensrc-leak-scan.py" --staged || exit 1; }
+# OPSEC DA-5: dollar amounts never enter staged artifact pages (daemon: unstage, not block).
+[ -f "$ROOT/scripts/git-hooks/pre-commit-money-guard.sh" ] && { bash "$ROOT/scripts/git-hooks/pre-commit-money-guard.sh" || exit 1; }
 # #308 advisory (never blocks): warn on a cross-session source-file edit, then claim it.
 bash "$ROOT/scripts/git-hooks/pre-commit-fileclaim-guard.sh" || true
 # #910 advisory (never blocks): warn when governed task state (tasks.json) is committed off main.
@@ -342,14 +348,14 @@ bash "$ROOT/scripts/git-hooks/pre-commit-governed-branch-guard.sh" || true
 exit 0
 HOOKEOF
         chmod +x "$PRE_COMMIT"
-        echo "[bootstrap] Installed git pre-commit guards (conflict-marker + path-replica + bash32-portability + memory-domain-tag + index-sweep + state-driver + suite-coverage + projection-drift + safe-area + fileclaim + governed-branch): $PRE_COMMIT"
+        echo "[bootstrap] Installed git pre-commit guards (conflict-marker + path-replica + bash32-portability + memory-domain-tag + index-sweep + state-driver + suite-coverage + projection-drift + safe-area + research-source + fileclaim + governed-branch): $PRE_COMMIT"
     else
         echo "[bootstrap] Git pre-commit guards already present."
     fi
 fi
 
 # 5b. Git commit-msg hook — born-governed guard (#248) + AI-attribution strip
-#     (Ant 2026-07-09: no Claude co-author trailers/session links in any history).
+#     (the owner 2026-07-09: no Claude co-author trailers/session links in any history).
 #     Re-installed on every bootstrap so it self-heals after a pull strips .git/hooks.
 COMMIT_MSG="$GIT_HOOKS_DIR/commit-msg"
 if [[ -d "$GIT_HOOKS_DIR" ]]; then
@@ -422,17 +428,19 @@ fi
 #     self-heals after a pull strips .git/hooks (grep-gate upgrades a direct-copy install).
 REF_TXN="$GIT_HOOKS_DIR/reference-transaction"
 if [[ -d "$GIT_HOOKS_DIR" ]]; then
-    if [[ ! -f "$REF_TXN" ]] || ! grep -q 'reference-transaction-autorescue' "$REF_TXN" 2>/dev/null; then
+    # grep-gate on the guard marker so pre-#13855 wrappers (autorescue only) are upgraded.
+    if [[ ! -f "$REF_TXN" ]] || ! grep -q 'main-discard-guard' "$REF_TXN" 2>/dev/null; then
         cat > "$REF_TXN" << 'HOOKEOF'
 #!/usr/bin/env bash
-# Auto-installed by bootstrap-claude-memory.sh (#3548)
-# Delegate to the tracked auto-rescue script. SAFETY: only the `committed` phase does any
-# work and git IGNORES a committed-phase hook's exit code; for every other phase
-# (prepared/aborted) we exit 0 INSTANTLY before resolving any path, so this wrapper can
-# never abort a ref transaction. Forwards the phase arg ($1) + ref lines on stdin.
-[ "$1" = committed ] || exit 0
+# Auto-installed by bootstrap-claude-memory.sh (#3548, #13855)
+# prepared:  main-discard-guard.sh may refuse a rewind of main onto origin that would drop
+#            local-only commits (fail-open: it allows the move on any internal error).
+# committed: reference-transaction-autorescue.sh tags whatever a rewind orphaned (git
+#            ignores a committed-phase exit code, so it can never abort anything).
+# Every other phase exits 0 at once. A missing script allows the move.
+case "$1" in prepared) S=main-discard-guard.sh ;; committed) S=reference-transaction-autorescue.sh ;; *) exit 0 ;; esac
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
-SCRIPT="$ROOT/scripts/git-hooks/reference-transaction-autorescue.sh"
+SCRIPT="$ROOT/scripts/git-hooks/$S"
 [ -f "$SCRIPT" ] && exec bash "$SCRIPT" "$@"
 exit 0
 HOOKEOF
@@ -496,6 +504,20 @@ _gname="$(git config --global --get user.name 2>/dev/null || true)"
 if printf '%s' "$_gname" | grep -qiE '<<MACHINE_2_ID>>|<<MACHINE_1_ID>>|partner-seat|claude|openclaw|anthropic|codex'; then
     git config --global user.name "<<OWNER_NAME>>"
     echo "[bootstrap] Global git user.name was a persona ('$_gname') -> reset to '<<OWNER_NAME>>'."
+fi
+
+# External-remote secrets guard (SC-7): ClaudeCode/git-hooks/pre-push runs a COPY outside any repo
+# (~/.openclaw/git-hooks) so a branch in the pushed repo cannot alter it. Nothing refreshed that copy,
+# so on 2026-11-18 <<MACHINE_1_ID>>'s was 10 lines behind and still blocked loopback URLs the 2026-11-16 fix
+# allows, on every push outside metis-os. Refresh it here from this checkout's committed guard
+# (bootstrap runs from post-merge in the main checkout only, never a worktree).
+_ext_guard_src="$REPO_ROOT/scripts/git-hooks/pre-push-secrets-guard.sh"
+_ext_guard_dst="$HOME/.openclaw/git-hooks/pre-push-secrets-guard.sh"
+if [[ -f "$_ext_guard_src" ]] && ! cmp -s "$_ext_guard_src" "$_ext_guard_dst" 2>/dev/null; then
+    mkdir -p "$(dirname "$_ext_guard_dst")"
+    cp "$_ext_guard_src" "$_ext_guard_dst.tmp.$$" && chmod 755 "$_ext_guard_dst.tmp.$$" \
+        && mv -f "$_ext_guard_dst.tmp.$$" "$_ext_guard_dst" \
+        && echo "[bootstrap] Refreshed external-remote secrets guard copy: $_ext_guard_dst"
 fi
 
 # Final sanity check: memory link resolves to a populated dir

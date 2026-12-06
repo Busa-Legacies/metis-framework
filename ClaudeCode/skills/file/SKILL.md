@@ -4,6 +4,8 @@ slug: file
 version: 1.0.0
 description: "Triage, dedup, relocate, and retire files across a repo surface — link-aware. Keeps the tree aligned with docs/repo-structure-filing-standard.md."
 argument-hint: "[surface to audit (optional)]"
+triggers: ["sprawl", "refile", "misfiled", "reorganize the folder", "clean up the docs folder"]
+phase: 8
 ---
 
 TRIGGER when: a directory has sprawled, a file feels misfiled, running the #107 repo-wide alignment audit, or after a burst of doc creation that left things un-indexed.

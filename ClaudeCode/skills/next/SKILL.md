@@ -3,6 +3,8 @@ name: Next Task
 slug: next
 version: 1.0.0
 description: "Atomically claim the next-highest-priority free task for THIS machine — collision-free even when several sessions wrap up at once. Write-side companion to /free-work."
+triggers: ["claim the next", "next task", "pick up the next"]
+phase: 0
 ---
 
 ## Steps
@@ -42,9 +44,9 @@ Pickup is **project-oriented** (#181): join a project (shared workspace, never a
    ```
    - Exit 0 (READY) → proceed.
    - Exit 1 (BLOCKED) → prerequisites unmet; surface the reason and pick the next free task instead.
-   - Exit 2 (MAYBE DONE) → verify passed before starting; confirm with Ant. If done, unclaim and run `/checkpoint` to close it.
+   - Exit 2 (MAYBE DONE) → verify passed before starting; confirm with the owner. If done, unclaim and run `/checkpoint` to close it.
 
-5. **Confirm with Ant**, then work the task. The lease is what keeps other sessions off it; presence is what lets sibling sessions in the same project see you and split the list.
+5. **Confirm with the owner**, then work the task. The lease is what keeps other sessions off it; presence is what lets sibling sessions in the same project see you and split the list.
 
 6. **When done:**
    ```bash

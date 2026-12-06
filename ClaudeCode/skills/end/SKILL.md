@@ -4,7 +4,11 @@ slug: end
 version: 1.0.0
 description: "Run the full session close protocol — commit, push, update state, compose daily log, sweep tasks, send handoff, integrity check."
 argument-hint: "[session name]"
+triggers: ["close out", "wrap up", "end session", "end the session", "tie up"]
+phase: 8
 ---
+
+**Only the owner starts this.** Never invoke /end yourself: not to hand off a heavy context, not because a closing question was gate-blocked. Heavy context → `/checkpoint` + handoff note and keep working (auto-compact carries the session). Step 12.5 refuses to mark a session finished unless his last typed prompt asked to end (2026-11-24: a self-invoked /end closed a live session and recovery skipped it).
 
 **Steps 1–3 are the minimum viable close** — do them first in case rate limits hit mid-protocol.
 
@@ -31,14 +35,14 @@ push a secret); WARN → eyeball the listed files; PASS/exit 0 → proceed. Chea
 
 ## Step 0c — Desktop-control hygiene restore (#654)
 If this session drove <<MACHINE_1_ID>>'s GUI (desktop control / vision loop / `desktop_action`), return the
-desktop to its pre-session state so Ant doesn't come back to stray windows:
+desktop to its pre-session state so the owner doesn't come back to stray windows:
 ```bash
 python3 scripts/computer_use/desktop_hygiene.py restore   # on <<MACHINE_1_ID>>, where the desktop lives
 ```
 No-op (`no_snapshot`) if the session opened nothing — safe to always run. Quits session-opened
 apps + closes session-opened windows; never touches pre-existing, dirty (unsaved), or PROTECTED/
 DENIED surfaces. Report the result line (`quit` / `closed_windows` / `skipped_dirty`). If the open
-windows were *intentional* for Ant, run `desktop_hygiene.py clear` instead. Remote (Air/<<MACHINE_2_ID>>)
+windows were *intentional* for the owner, run `desktop_hygiene.py clear` instead. Remote (<<MACHINE_2_ID>>)
 session that couldn't restore <<MACHINE_1_ID>> remotely → leave it; <<MACHINE_1_ID>>'s next `/start` sweeps it.
 Standard: `docs/process/desktop-control-hygiene.md`.
 
@@ -69,10 +73,10 @@ scripts/git-lock.sh run python3 scripts/working-context-update.py \
   --upsert '<KEY>::<changed thread text>' \
   --enforce-budget
 ```
-Thread KEY is the `[...]` label. If exit 2 (over budget without dropping a concurrent session's thread): STOP, surface it, resolve by `--remove`-ing genuinely-done threads. Add/clear blockers with `--upsert-blocker 'KEY::text'` / `--remove-blocker KEY` (KEY = the blocker's `#id`, else its first 24 chars; a `--remove`/`--remove-blocker` that matches nothing also exits 2, so fix the key, never ignore it). `--upsert` refuses (exit 2) a thread another session owns: that session updates it; `--take-over` only when deliberately adopting an abandoned thread. Preview with `--show`.
+Thread KEY is the `[...]` label. **An `--upsert` whose text contains a DONE/CLOSED/RESOLVED marker is auto-trimmed by `--enforce-budget` in the same run** (own-session DONE threads are the designed victims — `enforce_budget` only protects a *foreign* live session's thread), so the upsert lands and is dropped again and you still get `[ok]`. That is usually the right outcome for work you are parking, but read the FULL stderr — the `[trim] dropped DONE thread [KEY]` line sits above the remove-suggestion list, so a `| tail` hides it. If you meant the thread to survive, phrase it without a done-marker word or re-run the upsert without `--enforce-budget`. If exit 2 (over budget without dropping a concurrent session's thread): STOP, surface it, resolve by `--remove`-ing genuinely-done threads. Add/clear blockers with `--upsert-blocker 'KEY::text'` / `--remove-blocker KEY` (KEY = the blocker's `#id`, else its first 24 chars; a `--remove`/`--remove-blocker` that matches nothing also exits 2, so fix the key, never ignore it). `--upsert` refuses (exit 2) a thread another session owns: that session updates it; `--take-over` only when deliberately adopting an abandoned thread. Preview with `--show`.
 
 **Format contract (enforce strictly):**
-- Max 35 lines total
+- Size budget, not lines: target ≤16KB, close fails >22KB; each thread ≤400 chars (status + next step, refused on write if longer; detail goes in the task notes)
 - Allowed sections: `## Active focus` (1 line) · `## Open threads` (bullets) · `## Blockers` (bullets) · `## Next action` (1 line)
 - **No session narrative** — no "Session A/B/C did X". That belongs in the Scribe daily log.
 - **No completed work** — if it's done, it's gone. Only forward-looking state.
@@ -81,7 +85,7 @@ Thread KEY is the `[...]` label. If exit 2 (over budget without dropping a concu
 ## Step 4.5 — Reconcile progress ledgers → durable digest (never-lose)
 Every turn's sign-off was banked live by `hook-progress-ledger.sh` to
 `~/.openclaw/session-ledgers/`. Promote it — and sweep any **orphaned** ledgers from
-sessions that died without closing (the exact loss Ant flagged 2026-07-27):
+sessions that died without closing (the exact loss the owner flagged 2026-07-27):
 ```bash
 python3 scripts/ledger-reconcile.py --all-orphans
 ```
@@ -109,7 +113,7 @@ For each task that reached **done** this session and carries a `planRef`, check 
 
 ## Step 5d — Writing freshness sweep
 *(Only if this session touched writing — edited a `projects/writing/` draft or an external writing clone. Skip otherwise.)*
-The Writing Studio reads drafts + the portfolio/dataviz sources **live from disk**, so a session that edits writing must leave the most up-to-date version + an accurate status showing (Ant's rule, 2026-07-10). Run:
+The Writing Studio reads drafts + the portfolio/dataviz sources **live from disk**, so a session that edits writing must leave the most up-to-date version + an accurate status showing (the owner's rule, 2026-07-10). Run:
 ```bash
 bash scripts/writing-freshness-check.sh --force --deep
 ```
@@ -143,9 +147,10 @@ python3 scripts/project-workspace.py render-projection
 
 ## Step 8 — Cross-agent handoff
 ```bash
-scripts/send-handoff.sh '{"done":[...],"next":[...],"blockers":[...],"summary":"..."}'
+scripts/send-handoff.sh '{"done":[...],"next":[...],"blockers":[...],"suggested_skills":[...],"summary":"..."}'
 ```
-Fill `done`/`next`/`blockers` with **real content** — `[...]` is not acceptable. Script exits 0 even when <<MACHINE_1_ID>> is unreachable — **always run this step**.
+Fill `done`/`next`/`blockers` with **real content** — `[...]` is not acceptable.
+`suggested_skills` (adapted from mattpocock/skills handoff, MIT): the skills the next session should load first for the `next` items, in run order, each with a one-clause why, e.g. `"red-first: the parser in next[0] has a clean seam"`. Pick from `ClaudeCode/skills/INDEX.md` (the skills whose `triggers:` match the next items' wording are the ones the turn-start router will surface anyway). `[]` only when the next step is pure ops with no skill. Script exits 0 even when <<MACHINE_1_ID>> is unreachable — **always run this step**.
 
 ## Step 9 — Rename the session
 Run `/rename <short-descriptive-name>` matching the primary work done.
@@ -188,11 +193,20 @@ publisher stamps the matching session `status: finished` (revive-guarded — a r
 fresh session is NOT marked). Clean no-op outside tmux. Run it LAST among the command steps (after the
 lock release) so the marker sits at the true session end. The row rides the Step 1/2 commit or auto-sync.
 
-## Step 13 — Session sign-off (project-organized close brief, Ant 2026-08-22)
+**Always run it, even when the session was already closed** and there is nothing else to do (#12000).
+MetisTerm's End button sends `/end` and keeps the tmux session open until a marker newer than that send
+appears; answering "already closed" without a fresh marker left sessions open for hours.
+
+**The tmux session then closes itself** (the owner 2026-10-21): with `--reason ended` the script starts a
+detached `session-graceful-end.py --after-end` watcher that closes the session about 12s after this
+turn stops. It backs off if the owner types new work, a `/restart` is pending, or a new Claude session takes
+the tmux session. Keep it open with `SESSION_END_NO_CLOSE=1`.
+
+## Step 13 — Session sign-off (project-organized close brief, the owner 2026-08-22)
 Keep the required header — `**<area> › <#id slug>** — <done|banked|blocked|in-progress>` (hook-enforced) —
 but the `/end` close body is NOT the per-turn Done/Verified/Check (every turn already banked that; repeating
 it by close is noise). Instead write a **brief, organized progress update grouped by project/milestone**, so
-Ant can see effort-per-assigned-project and the in-/out-of-scope tangents at a glance:
+the owner can see effort-per-assigned-project and the in-/out-of-scope tangents at a glance:
 
 ```
 **session › /end close** — <status>
@@ -204,14 +218,15 @@ Ant can see effort-per-assigned-project and the in-/out-of-scope tangents at a g
 ## Tasks this session
 - In-scope (assigned/requested): <task named + (#id)> — <done|handed-off|blocked>
 - Out-of-scope / tangents: <bug-fix, incident, overlap> — <what forced it + outcome>
-  (name tangents explicitly — unplanned bug-fixing / incidents / rabbit-holes are the effort leak Ant wants visible)
+  (name tangents explicitly — unplanned bug-fixing / incidents / rabbit-holes are the effort leak the owner wants visible)
 
 ## Follow-ups (next session)
 - <named task (#id)> — <the one next action> ; note any handoffs/owners
+- Suggested skills next: <skill → skill, in run order, one-clause why> (same list as the Step 8 handoff)
 ```
 
 Rules: every task NAMED with `(#id)` (never bare #NNN); effort labels are rough, not precise; a tangent that
-ate real time gets its own line even if tiny in output. This is the last thing Ant reads — it must let him
+ate real time gets its own line even if tiny in output. This is the last thing the owner reads — it must let him
 reconstruct *where the session's effort went, per project,* not just what shipped.
 
 ## Run-all gate

@@ -1,3 +1,18 @@
+---
+title: Task Naming Convention
+type: process
+tags: [process, tasks]
+related:
+- docs/process/goals.md
+- docs/process/legacy-id-mapping.md
+- docs/process/projects.md
+- docs/process/task-queue.md
+- docs/process/task-writing-protocol.md
+code:
+- workspace/state/OPEN_TASKS.md
+- scripts/agent-work.py
+- scripts/lib/close_integrity_canonical.py
+---
 # Task Naming Convention
 
 Version: 1.0 (adopted 2026-06-01)

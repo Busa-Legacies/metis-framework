@@ -25,8 +25,12 @@ from tier1_state_constants import (  # noqa: E402,F401
     DISMISSABLE_STATES,
     TASK_MUTABLE_FIELDS,
     VALID_AGENTS,
+    VALID_DECISION_DEPTHS,
+    VALID_DECISION_MODES,
     VALID_DONEWHEN_TYPES,
     VALID_ORIGINS,
+    VALID_TASK_KINDS,
+    VALID_TASK_REPOS,
     VALID_TASK_STATES,
 )
 from tier1_state_validation import (  # noqa: E402,F401
@@ -39,6 +43,7 @@ from tier1_state_validation import (  # noqa: E402,F401
     find_near_duplicate,
     parse_patch,
     validate_focus_patch,
+    validate_prerequisites,
     validate_state_transition,
     validate_task_patch,
     validate_task_shape,
@@ -328,6 +333,10 @@ def validate_board_fields(task_id: str, task: dict, require_present: bool = True
         if missing:
             errors.append(f"missing required board fields: {', '.join(missing)}")
 
+    ref_err = references_shape_error(task)
+    if ref_err:
+        errors.append(ref_err)
+
     area = task.get("area")
     if area is not None:
         valid_areas = load_valid_areas()
@@ -365,8 +374,46 @@ def validate_board_fields(task_id: str, task: dict, require_present: bool = True
     if domain is not None and domain not in VALID_DOMAINS:
         errors.append(f"invalid domain {domain!r} (valid: {', '.join(sorted(VALID_DOMAINS))})")
 
+    # Task 12410: repo says where the work's code lives, and Example account routing keys on it,
+    # so a example-* project task must state it at creation instead of being guessed from its name.
+    repo = task.get("repo")
+    if repo is not None and repo not in VALID_TASK_REPOS:
+        errors.append(f"invalid repo {repo!r} (valid: {', '.join(sorted(VALID_TASK_REPOS))})")
+    elif require_present and repo is None and "example" in str(task.get("project") or "").lower():
+        errors.append(f"repo is required on a {task.get('project')} task (valid: {', '.join(sorted(VALID_TASK_REPOS))})")
+
+    # Decision tasks (#8758): kind=decision needs a mode; a mode on any other task is a mistake.
+    kind, mode, depth = task.get("kind"), task.get("mode"), task.get("depth")
+    if kind is not None and kind not in VALID_TASK_KINDS:
+        errors.append(f"invalid kind {kind!r} (valid: {', '.join(sorted(VALID_TASK_KINDS))})")
+    elif kind == "decision" and mode is None:
+        errors.append(f"mode is required on a decision task (valid: {', '.join(sorted(VALID_DECISION_MODES))})")
+    elif mode is not None and kind != "decision":
+        errors.append("mode only applies to kind: decision tasks")
+    if mode is not None and mode not in VALID_DECISION_MODES:
+        errors.append(f"invalid mode {mode!r} (valid: {', '.join(sorted(VALID_DECISION_MODES))})")
+    if depth is not None and depth not in VALID_DECISION_DEPTHS:
+        errors.append(f"invalid depth {depth!r} (valid: {', '.join(sorted(VALID_DECISION_DEPTHS))})")
+
     if errors:
         raise ValueError(f"{task_id}: " + "; ".join(errors))
+
+
+DONEWHEN_COVERAGE_LOG = os.path.expanduser("~/.openclaw/logs/donewhen-coverage.jsonl")
+
+
+def _donewhen_coverage_record(task_id: str, stage: str, coverage: str) -> None:
+    """Append one doneWhen-coverage record (#5100 done-time, #6773 create-time). stage is
+    "create" (coverage = the contract type the task was born with, or "default" when the
+    forward-gate had to supply the acceptance default) or "done" (check | acceptance | none).
+    The create-stage stream is what makes default-reliance measurable over time. Never raises."""
+    try:
+        os.makedirs(os.path.dirname(DONEWHEN_COVERAGE_LOG), exist_ok=True)
+        with open(DONEWHEN_COVERAGE_LOG, "a") as f:
+            f.write(json.dumps({"ts": now_iso(), "task": task_id, "stage": stage,
+                                "coverage": coverage}) + "\n")
+    except OSError:
+        pass
 
 
 def _donewhen_coverage_nudge(task_id: str, task: dict) -> None:
@@ -386,13 +433,7 @@ def _donewhen_coverage_nudge(task_id: str, task: dict) -> None:
         outcome = "acceptance"
     else:
         outcome = "none"
-    log = os.path.expanduser("~/.openclaw/logs/donewhen-coverage.jsonl")
-    try:
-        os.makedirs(os.path.dirname(log), exist_ok=True)
-        with open(log, "a") as f:
-            f.write(json.dumps({"ts": now_iso(), "task": task_id, "coverage": outcome}) + "\n")
-    except OSError:
-        pass
+    _donewhen_coverage_record(task_id, "done", outcome)
     if outcome == "none":
         sys.stderr.write(
             f"⚠ doneWhen-coverage: {task_id} is being marked done with no verifiable doneWhen "
@@ -401,7 +442,7 @@ def _donewhen_coverage_nudge(task_id: str, task: dict) -> None:
             f"an explicit acceptance criterion for manual/behavioral work. (advisory, not blocking)\n")
 
 
-# Ghost-control gate (#8105 follow-up, Ant 2026-10-08: "false or ghost buttons must not pass").
+# Ghost-control gate (#8105 follow-up, the owner 2026-10-08: "false or ghost buttons must not pass").
 # The mobile New Session task (#7208) closed on a screenshot showing the button rendered; the
 # button never actually started a session. A task that ships an interactive UI control must
 # prove the control WORKS: something was clicked/tapped/submitted and its effect observed.
@@ -434,6 +475,39 @@ def ghost_control_violation(task: dict) -> str | None:
             "'[render-only: <why no behavior applies>]'.")
 
 
+# Reference-match gate (#17845, the owner 2026-12-01: "how do our qa testing protocols compare our
+# examples provided and specs to the final product"). QA checked renders against the general design
+# rules and the diff against doneWhen text, but nothing compared the built result to the examples we
+# were given, so matching them depended on the builder remembering to look. A task that carries
+# `references` must record a side-by-side comparison of the final render against them.
+_REFERENCE_MATCH_RE = re.compile(r"reference-match:\s*\S.{11,}", re.IGNORECASE)
+_REFERENCE_WAIVER_RE = re.compile(r"\[no-reference-match:\s*[^\]]{12,}\]", re.IGNORECASE)
+
+
+def references_shape_error(task: dict) -> str | None:
+    """Pure: `references`, when present, is a list of non-empty strings (paths or URLs)."""
+    refs = task.get("references")
+    if refs is None:
+        return None
+    if not isinstance(refs, list) or not all(isinstance(r, str) and r.strip() for r in refs):
+        return "references must be a list of non-empty path/URL strings"
+    return None
+
+
+def reference_match_violation(task: dict) -> str | None:
+    """Pure: return a refusal reason when a task with references has no comparison evidence."""
+    if not task.get("references"):
+        return None
+    vm = str(task.get("verificationMethod") or "")
+    if _REFERENCE_MATCH_RE.search(vm) or _REFERENCE_WAIVER_RE.search(vm):
+        return None
+    return ("carries references (the examples the result must match) but verificationMethod has no "
+            "'reference-match:' comparison. Render the final result at the reference's width, put it "
+            "beside each reference, verdict every intended match and intended difference, and record "
+            "'reference-match: <comparison image> <n>/<m> matched' (qa-ui Reference-match gate). If a "
+            "reference no longer applies, say why with '[no-reference-match: <reason>]'.")
+
+
 def validate_done_gate(task_id: str, old_state: str, task: dict):
     if task.get("state") != "done":
         return
@@ -456,11 +530,26 @@ def validate_done_gate(task_id: str, old_state: str, task: dict):
     ghost = ghost_control_violation(task)
     if ghost:
         raise ValueError(f"{task_id}: done refused (ghost-control gate): {ghost}")
+    ref = reference_match_violation(task)
+    if ref:
+        raise ValueError(f"{task_id}: done refused (reference-match gate): {ref}")
     _donewhen_coverage_nudge(task_id, task)
+
+
+def _guard_human_review(task_id, patch, actor):
+    """humanReviewed is a person's mark (task 12495): the headless pace governor runs only
+    tasks a person wrote or reviewed, so an agent actor may not set it on its own say-so."""
+    if "humanReviewed" not in patch:
+        return
+    who = str(actor or "").strip().lower().split("-")[0]
+    if not who or who in VALID_AGENTS or who in {"lease", "governor", "pace", "daemon", "system"}:
+        raise ValueError(f"{task_id}: humanReviewed can only be set by a person "
+                         f"(actor {actor!r} is an agent); pass --actor <person>")
 
 
 def create_task(args):
     new_task = parse_patch(args.patch)
+    _guard_human_review(new_task.get("taskId") or "new task", new_task, getattr(args, "actor", ""))
 
     # #5255 (post-mortem D1): before an AUTO-MINT reads any local state, assert this
     # clone's task state isn't behind origin/main (self-healing ff first; refusal names
@@ -483,12 +572,23 @@ def create_task(args):
     if missing:
         errors.append(f"missing required fields: {', '.join(missing)}")
 
-    # #6773 forward-gate (warn-first): a task born without a completion contract
-    # can never be auto-closed by the nightly needs-verification-drain (Segment A
-    # runs doneWhen.check) — that gap is the root of the 2026-09 verification leak
-    # (146 shipped-but-unclosed tasks). Nudge every new task toward a doneWhen;
-    # non-fatal for now (a hard require would wedge existing callers — hardening +
-    # caller audit tracked under #6773) so creation is never blocked.
+    # #6773 forward-gate: a task born without a completion contract can never be
+    # auto-closed by the nightly needs-verification-drain (Segment A runs
+    # doneWhen.check) — that gap is the root of the 2026-09 verification leak
+    # (146 shipped-but-unclosed tasks). The contract is REQUIRED-with-nuance:
+    #   - omitted            -> warn + default {type: acceptance, criteria: [what the task
+    #                           says it delivers]} so creation never wedges the ~15
+    #                           automated callers (inbound-watch, frontier-scan, insights,
+    #                           self-heal, notion-intake, ...) that predate the gate;
+    #                           acceptance routes to the drain's human/arbiter path, the
+    #                           same place a no-doneWhen task used to land.
+    #   - check/both, no check  -> hard reject (validate_task_shape -> validate_done_when:
+    #                           the drain would have nothing to run).
+    #   - bad type              -> hard reject (same validator).
+    # Pinned by scripts/tests/test_create_task_donewhen_gate.py. The create-time
+    # coverage record makes default-reliance measurable (87% of tasks minted in the
+    # gate's first 6 weeks took the default) — the follow-on lever is callers passing
+    # an intentional check, not a harder gate.
     _dw = new_task.get("doneWhen")
     if not _dw:
         print(
@@ -497,22 +597,14 @@ def create_task(args):
             "mechanical close by the nightly drain, set type:check + a runnable check.",
             file=sys.stderr,
         )
-        # Hardened require without wedging (#6773): rather than reject the ~15 automated
-        # callers that omit doneWhen (inbound-watch, frontier-scan, insights, self-heal,
-        # notion-intake, ...), default a valid contract so EVERY task is born governable.
-        # acceptance routes to the drain's human-verify path (same as the old no-doneWhen
-        # behaviour) — no drain/projection behaviour change, just an explicit contract.
         # acceptance requires a non-empty criteria list, so derive one from what the task
         # already says it will deliver (expectedArtifact, else summary).
         _crit = str(new_task.get("expectedArtifact") or new_task.get("summary") or
                     "Delivered per task summary; owner/arbiter confirms").strip()[:300]
         new_task["doneWhen"] = {"type": "acceptance", "criteria": [_crit]}
-    elif isinstance(_dw, dict) and _dw.get("type") in ("check", "both") and not str(_dw.get("check") or "").strip():
-        print(
-            "WARN [#6773 forward-gate]: doneWhen.type is check/both but doneWhen.check "
-            "is empty — the drain has nothing to run. Provide a runnable check (exit 0 = done).",
-            file=sys.stderr,
-        )
+        _dw_coverage = "default"
+    else:
+        _dw_coverage = str(_dw.get("type") or "invalid") if isinstance(_dw, dict) else "invalid"
 
     try:
         validate_title("create-task", new_task)
@@ -567,6 +659,7 @@ def create_task(args):
         lambda: validate_task_shape(task_id, task, require_rich=not backfill),
         lambda: validate_board_fields(task_id, task, require_present=not backfill),
         lambda: (None if backfill else validate_done_gate(task_id, None, task)),
+        lambda: validate_prerequisites(task_id, task, tasks, doc.get("archivedIds", [])),
     ):
         try:
             gate()
@@ -606,6 +699,10 @@ def create_task(args):
     if args.check:
         print(json.dumps(task, indent=2))
         return
+
+    # #6773: record the contract this task is born with (after the id is minted, real
+    # creates only) so the default-reliance rate is a number, not a guess.
+    _donewhen_coverage_record(task_id, "create", _dw_coverage)
 
     # #3260: persist with lost-update recovery + a hard on-disk verify. create_task loads the
     # whole tasks.json (above), appends, and writes it back — a read-modify-write. A concurrent
@@ -1195,6 +1292,93 @@ def delete_milestone(args):
         commit_governed_state(f"milestone({slug}/{mid}): delete (empty)")
 
 
+MILESTONE_MOVE_DIRECTIONS = ("up", "down")
+
+
+def move_milestone(args):
+    """Move one milestone up or down by one place within its project (#16795).
+
+    Milestone order is implicit: it is the position in the project's milestones[]
+    array, and that order is load-bearing. progress.current_milestone /
+    priorities.current_milestone take the first non-done milestone in that order as
+    the project's live front (MILESTONE_FRONT boost in free-work and the priority
+    ranking), so a reorder is a governed change, never a view setting.
+
+    Guards, in order:
+      - --expected-order is the order the caller saw (comma-separated ids). If the
+        live order already equals the requested result, this is a retry of a move
+        that landed: a no-op, exit 0 (idempotent). Otherwise a live order that
+        differs from --expected-order is refused as stale (projects carry no
+        per-record revision; the order itself is the precise version of what this
+        op changes, so an unrelated edit to the project never blocks a move).
+      - a move past either end is refused.
+    Only the moved milestone's position changes; every milestone record is kept
+    as-is (same objects, same fields). The move is audited in the project's
+    milestoneMoves[] ({milestoneId, direction, from, to, order, actor, at}, 1-based
+    positions, order = the resulting id order), the project-level analogue of a
+    task's stateCorrections[].
+    """
+    slug = str(getattr(args, "slug", "") or "").strip()
+    mid = str(getattr(args, "milestone_id", "") or "").strip()
+    direction = str(getattr(args, "direction", "") or "").strip()
+    actor = str(getattr(args, "actor", "") or "").strip()
+    raw_expected = str(getattr(args, "expected_order", "") or "")
+    if not slug or not mid:
+        raise ValueError("move-milestone: --slug and --milestone-id are required")
+    if direction not in MILESTONE_MOVE_DIRECTIONS:
+        raise ValueError(f"move-milestone: --direction must be one of {', '.join(MILESTONE_MOVE_DIRECTIONS)}")
+    if not actor:
+        raise ValueError("move-milestone: --actor is required")
+    expected = [x.strip() for x in raw_expected.split(",") if x.strip()]
+    if not expected:
+        raise ValueError("move-milestone: --expected-order is required (the milestone ids in the order you saw them)")
+    if len(set(expected)) != len(expected) or mid not in expected:
+        raise ValueError("move-milestone: --expected-order must list each milestone once and include --milestone-id")
+
+    doc = load_json(PROJECTS_PATH)
+    proj, _ms = _find_milestone(doc, slug, mid)
+    milestones = proj.get("milestones") or []
+    current = [m.get("id") for m in milestones]
+
+    i = expected.index(mid)
+    j = i - 1 if direction == "up" else i + 1
+    target = None
+    if 0 <= j < len(expected):
+        target = list(expected)
+        target[i], target[j] = target[j], target[i]
+
+    if target is not None and current == target:
+        print(f"Milestone {slug}/{mid} is already in place (no change)")
+        return
+    if current != expected:
+        raise ValueError(
+            f"move-milestone: the milestone order of {slug} changed since it was loaded "
+            f"(now {','.join(str(x) for x in current)}); reload and try again. Nothing was moved."
+        )
+    if target is None:
+        raise ValueError(f"move-milestone: {mid} is already {'first' if direction == 'up' else 'last'}; nothing was moved")
+
+    at = now_iso()
+    entry = {
+        "milestoneId": mid, "direction": direction, "from": i + 1, "to": j + 1,
+        "order": target, "actor": actor, "at": at,
+    }
+    if args.check:
+        print(json.dumps({"project": slug, "move": entry}, indent=2))
+        return
+
+    moved = milestones.pop(i)
+    milestones.insert(j, moved)
+    proj["milestones"] = milestones
+    proj.setdefault("milestoneMoves", []).append(entry)
+    proj["updatedAt"] = at
+    doc["updatedAt"] = at
+    dump_json(PROJECTS_PATH, doc)
+    print(f"Moved milestone {slug}/{mid} {direction}: position {i + 1} -> {j + 1}")
+    if not getattr(args, "no_commit", False):
+        commit_governed_state(f"milestone({slug}/{mid}): move {direction}")
+
+
 def reassign_task(args):
     """Move a task between milestones within its project, or unassign it. Milestone
     membership for the Plan drill is authoritative in each milestone's taskIds[]
@@ -1304,6 +1488,10 @@ def cascade_unblock_dependents(tasks, resolved_tid, actor):
     return cleared
 
 
+# Fields that only change how a task is DISPLAYED; patching them alone does not bump updatedAt.
+DISPLAY_ONLY_FIELDS = frozenset({"displayTitle"})
+
+
 def update_task(args):
     doc = load_json(TASKS_PATH)
     tasks = doc.get("tasks", [])
@@ -1320,12 +1508,17 @@ def update_task(args):
 
     patch = parse_patch(args.patch)
     validate_task_patch(args.task_id, patch)
+    _guard_human_review(args.task_id, patch, args.actor)
     _enforce_append_only(args.task_id, task, patch)
 
     new_task = copy.deepcopy(task)
     new_task.update(patch)
     validate_state_transition(args.task_id, task.get("state"), new_task.get("state"))
-    new_task["updatedAt"] = now_iso()
+    # A display-only patch (a UI label) is not activity on the task: it keeps updatedAt, which
+    # the inbox reads as "last touched" for its age label and its 7-day park rule. A sentence-case
+    # relabel of ~935 tasks (2026-11-28) stamped them all "47s ago" and un-parked aged cards.
+    display_only = bool(patch) and set(patch) <= DISPLAY_ONLY_FIELDS
+    new_task["updatedAt"] = task.get("updatedAt") if display_only and task.get("updatedAt") else now_iso()
     new_task["updatedBy"] = args.actor
     new_task["updatedBySession"] = _current_session()
     new_task["revision"] = task.get("revision", 0) + 1
@@ -1345,6 +1538,7 @@ def update_task(args):
     validate_task_shape(args.task_id, new_task)
     validate_board_fields(args.task_id, new_task, require_present=False)
     validate_done_gate(args.task_id, task.get("state"), new_task)
+    validate_prerequisites(args.task_id, new_task, tasks, doc.get("archivedIds", []))
 
     if args.check:
         print(json.dumps(new_task, indent=2))
@@ -1792,6 +1986,9 @@ def _valid_values_map():
         "project": sorted(load_valid_project_slugs()),
         "owner": sorted(VALID_AGENTS),  # owner shares the agent vocabulary
         "doneWhen.type": sorted(VALID_DONEWHEN_TYPES),
+        "kind": sorted(VALID_TASK_KINDS),
+        "mode": sorted(VALID_DECISION_MODES),
+        "depth": sorted(VALID_DECISION_DEPTHS),
     }
 
 

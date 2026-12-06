@@ -148,7 +148,7 @@
       "memory": "ClaudeCode/memory",
       "sessionIdEnv": "ANTIGRAVITY_SESSION_ID",
       "lifecycle": "prompts",
-      "notes": "DECLINED 2026-07-29. Bundling gate PASSES (bundled in Google AI Pro/Ultra, not metered) but quota disqualifies it: post-March-2026 credit system cut Pro to ~100 req/day, weekly hard cap that does not roll, multi-day lockouts widely reported. Violates the ladder's never-down property. Gemini already sits in the ladder as <<MACHINE_1_ID>> fallback 3 on a FREE API key, so the $20 consumer tier contributed zero lane capacity \u2014 Ant downgraded to Google One storage-only. Revisit ONLY if Google restores usable bundled quota; if a Gemini lane is ever needed, use a metered AI Studio key."
+      "notes": "DECLINED 2026-07-29. Bundling gate PASSES (bundled in Google AI Pro/Ultra, not metered) but quota disqualifies it: post-March-2026 credit system cut Pro to ~100 req/day, weekly hard cap that does not roll, multi-day lockouts widely reported. Violates the ladder's never-down property. Gemini already sits in the ladder as <<MACHINE_1_ID>> fallback 3 on a FREE API key, so the $20 consumer tier contributed zero lane capacity \u2014 the owner downgraded to Google One storage-only. Revisit ONLY if Google restores usable bundled quota; if a Gemini lane is ever needed, use a metered AI Studio key."
     },
     {
       "id": "copilot",
@@ -180,7 +180,7 @@
       "memory": "ClaudeCode/memory",
       "sessionIdEnv": "CURSOR_SESSION_ID",
       "lifecycle": "rules",
-      "notes": "$20/mo agentic IDE with a headless CLI (cursor-agent) that reads AGENTS.md. DECLINED for now: its differentiator is the editor surface, which is redundant with Claude Code + Codex CLI for a headless, multi-session framework. Revisit only if Ant wants a hands-on IDE."
+      "notes": "$20/mo agentic IDE with a headless CLI (cursor-agent) that reads AGENTS.md. DECLINED for now: its differentiator is the editor surface, which is redundant with Claude Code + Codex CLI for a headless, multi-session framework. Revisit only if the owner wants a hands-on IDE."
     }
   ]
 }

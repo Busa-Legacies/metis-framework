@@ -4,6 +4,8 @@ slug: start
 version: 1.0.0
 description: "Begin a new session — collect git/system/task state, detect cold pickup, and present a ranked workstream briefing."
 argument-hint: "[focus hint (optional)]"
+triggers: ["start session", "start the session", "where did we leave off", "good morning"]
+phase: 0
 ---
 
 ## Step 0 — Fast path (default): the assembled brief (#2467)
@@ -17,7 +19,7 @@ cd ~/metis-os && python3 scripts/start-brief.py
 If it prints a `SESSION BRIEF` block, **present that as the briefing** — skip the manual assembly
 in Steps 1–7 (they are the FALLBACK for when the script errors). Then still do the interactive-only
 follow-ups the script can't: **Step 5b** ready-check on any WIP lease it flagged, **Step 5d** Notion
-`fold-it` actions that need an edit-vs-canonical diff, and the Step-7 close (ask Ant which option —
+`fold-it` actions that need an edit-vs-canonical diff, and the Step-7 close (ask the owner which option —
 the workstream map's ★ is the recommended pick). If `$ARGUMENTS` was given, apply it as a filter/hint.
 The script self-gates on an **arbiter-vs-spec check** (`validate()`): if the assembled brief fails
 structural conformance to `briefing-format.md` it exits non-zero and prints nothing, so a malformed
@@ -88,7 +90,7 @@ session's baseline is never touched):
 ```bash
 python3 scripts/computer_use/desktop_hygiene.py restore --if-stale 1800   # <<MACHINE_1_ID>> only
 ```
-`no_snapshot`/`fresh_skip` → nothing to do. On <<MACHINE_2_ID>>/Air (no desktop control), skip. If it closes
+`no_snapshot`/`fresh_skip` → nothing to do. On <<MACHINE_2_ID>> (no desktop control), skip. If it closes
 anything, note it in the briefing (Step 7). Standard: `docs/process/desktop-control-hygiene.md`.
 
 ## Step 4 — Working context
@@ -122,7 +124,7 @@ Read the buckets: **CLAIMED / BLOCKED / FREE / DRIFT / WIP**.
 - Presence roster → sibling sessions in a project; brief by project, not by isolated task
 
 **Gated insights (don't let them rot):** surefire, low-risk insights auto-graduate to `queued`
-and get acted on; the rest sit in the inbox gate. Surface the gated count so Ant sees them:
+and get acted on; the rest sit in the inbox gate. Surface the gated count so the owner sees them:
 ```bash
 python3 scripts/insights-inbox.py --summary
 ```
@@ -140,7 +142,7 @@ If `free-work.py` reported **WIP** items, run `task-ready.sh` on each:
 ```bash
 bash ~/metis-os/scripts/task-ready.sh "<label>"
 ```
-- Exit 2 (MAYBE DONE) → surface prominently; ask Ant to confirm before re-working
+- Exit 2 (MAYBE DONE) → surface prominently; ask the owner to confirm before re-working
 - Exit 1 (BLOCKED) → surface; recommend releasing or switching to the blocking task
 - Exit 0 (READY) → continue normally
 
@@ -156,9 +158,9 @@ cd ~/metis-os && python3 scripts/agent-work.py reconcile
 ```bash
 cd ~/metis-os && python3 scripts/notion-session-sweep.py
 ```
-Surfaces judgment cards Ant directed from his phone that need an agent this session:
+Surfaces judgment cards the owner directed from his phone that need an agent this session:
 - **`judgment`** reason → card marked `Action=▶ Run on <<MACHINE_1_ID>>` with no Run Key (not a script — needs your call/action). The poller defers these here.
-- **`fold-it`** reason → `Status=Edited: fold it` → diff Ant's edits vs the repo canonical, fold voice deltas, set `Status=Done` ([[project_notion_command_center]]).
+- **`fold-it`** reason → `Status=Edited: fold it` → diff the owner's edits vs the repo canonical, fold voice deltas, set `Status=Done` ([[project_notion_command_center]]).
 
 Include any surfaced cards in the briefing as a **Control Center** section and treat them as high-priority pickups. Soft-fail: if the sweep errors (Notion down, token/share issue → `restricted_resource`/`object_not_found`), note "Control Center unreachable" and continue — never block session start. Reading per-card comments is the #219 feedback loop (gated on the comment-capability toggle).
 
@@ -172,7 +174,7 @@ Per-work-class trust tiers (spec'd code · infra/maintenance · voice drafting �
 ```bash
 cd ~/metis-os && python3 scripts/reasoning-proposal-review.py --list
 ```
-The weekly `ant.reasoning-synthesize` job distills the growing mindset/ratings/decision corpus into doctrine-improvement proposals; this is the review seam so they don't pile up unseen. **If any are pending**, surface a one-line **Reasoning proposals** note (count + newest date) in the briefing so Ant can review/accept via `reasoning-proposal-review.py --proposal <f> --action accept|edit|reject`. None pending → stay silent (state-layer, not an FYI). Soft-fail: script errors → skip.
+The weekly `ant.reasoning-synthesize` job distills the growing mindset/ratings/decision corpus into doctrine-improvement proposals; this is the review seam so they don't pile up unseen. **If any are pending**, surface a one-line **Reasoning proposals** note (count + newest date) in the briefing so the owner can review/accept via `reasoning-proposal-review.py --proposal <f> --action accept|edit|reject`. None pending → stay silent (state-layer, not an FYI). Soft-fail: script errors → skip.
 
 ## Step 6 — Dispatched/pending agent work
 Scan `## Open threads` for items marked `[Scout/Smith dispatched]` or `awaiting`. Note any with results ready to review and apply.
@@ -182,7 +184,7 @@ See `briefing-format.md` in this skill directory for the exact output template.
 
 If `$ARGUMENTS` was provided, use it as a filter/hint: prioritise options that match, note if it conflicts with a WIP/CLAIMED item.
 
-After the briefing: ask Ant which option to take. **Do not claim anything yet** — claiming happens when Ant picks a task.
+After the briefing: ask the owner which option to take. **Do not claim anything yet** — claiming happens when the owner picks a task.
 
 ## Failure modes
 - `openclaw status` times out → note "openclaw unreachable" in System line; continue

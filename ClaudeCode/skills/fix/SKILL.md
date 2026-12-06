@@ -1,85 +1,150 @@
 ---
 name: Fix Bug
 slug: fix
-version: 1.0.0
-description: "Fix a bug through a quality-controlled workflow — reproduce, find root cause, fix (never a band-aid), verify empirically, route the lesson."
+version: 2.0.0
+description: "Fix a bug through a quality-controlled workflow: build a red-capable check, minimise, rank falsifiable hypotheses, instrument, fix the root cause (never a band-aid), verify empirically, route the lesson. Auto-fires when anything is broken, failing, erroring, crashing, slow, flaky or regressed."
+effort: xhigh
 argument-hint: "[bug]"
+triggers:
+  - bug
+  - keeps failing
+  - is failing
+  - failed to
+  - fails to
+  - too slow
+  - so slow
+  - is slow
+  - slow to load
+  - an error
+  - error when
+  - throws an error
+  - getting an error
+  - is buggy
+  - still not working
+  - still not showing
+  - still not fixed
+  - still broken
+  - broken
+  - failing
+  - fails
+  - exception
+  - traceback
+  - crash
+  - regression
+  - regressed
+  - not working
+  - stopped working
+  - flaky
+  - hangs
+  - debug
+  - diagnose
+  - doesnt work
+  - isnt working
+  - not showing
+  - arent showing
+  - still seeing
+  - keeps getting
+  - investigate and fix
+  - fix this
+  - you said you fixed
+  - you said you did
+  - command not found
+  - not seeing
+  - doesnt include
+  - fix the
+  - is ringing
+  - dont appear to be working
+  - auto selected
+  - getting blocked
+  - didnt work
+  - didn't work
+  - still missing
+  - still broken
+phase: 4
 ---
 
-TRIGGER when: something is broken/misbehaving, or a task is a bug fix.
-DO NOT trigger for: a feature/buildout (use /plan→/build), a trivial typo (just fix it), or a flaky-tooling artifact you haven't confirmed is a real defect.
+<!-- public-skill: build/fix -->
+Prevents: fixing symptoms instead of root causes, reintroducing bugs due to lack of verification.
 
-Bug-fixing is **inline Claude work** — it's the runtime-debugging exception to <<MACHINE_1_ID>>-routing (needs live tool calls + session error context). You may dispatch a research sub-question to scout, but the debugging loop itself stays inline.
+Use when:  
+- A bug is reported with a clear symptom (error, crash, regression, flaky behavior).  
+- The issue is reproducible and not a one-off typo.  
+- The fix requires root-cause analysis, not just a band-aid.  
 
-## Pre-flight
-If `$ARGUMENTS` is empty: `Usage: /fix <what's broken — symptom, error, or #NNN>`.
-If the bug maps to a governed task `#NNN`, note it — the lesson-routing in Step 6 may patch it.
-**External-service failure?** (MS365, Notion, ClickUp, an API/auth flow) grep the memory index + archive for the service name BEFORE the first live retry — recurring failure modes are often already answered there (#524: ~8 round-trips once burned on a memory-answered MS365 mode).
+Not for:  
+- Feature development (use plan then build).  
+- Trivial typos (just fix them inline).  
+- Flaky tooling artifacts not tied to real defects.  
 
-## Step 1 — Reproduce first (non-negotiable)
-Establish a deterministic trigger before changing anything:
-- Run the exact failing command / path. Capture the error text, exit code, and wrong output verbatim — this is your before/after baseline.
-- **Rule out flaky tooling before assuming a defect.** Garbled or truncated tool output is a transport fault, not data — re-run and confirm the failure is real and repeatable. Never debug a phantom or fabricate a cause from one noisy run.
-- **For remote-access failures, prove the failing layer before changing trust boundaries.** Check the client prerequisite first (VPN/Tailscale on, correct network, DNS/IP reachable) and compare from both sides (client → service and host-local → service). Do not widen a bind address, CORS/auth policy, firewall, or LaunchAgent environment unless host-local success plus client-side failure proves the server exposure is the root cause; otherwise log the client/network finding and leave the service posture unchanged.
-- If genuinely unreproducible: say so, capture what you tried, and stop — do not "fix" by guessing. An unreproducible bug becomes a logged task with repro attempts, not a speculative patch.
+1. Build a red-capable check  
+   - Create a tight, fast, deterministic test or script that fails when the bug is present.  
+   - Use the minimal reproduction (curl, CLI, test, harness) that asserts the exact symptom.  
+   - Rule out flaky tooling or transport noise before assuming a real defect.  
+   - Done when: a command exists that goes red on the bug and can be run unattended.  
 
-## Step 2 — Investigate the root cause (trace every layer)
-Trace the failure to its actual origin — not the first plausible-looking line:
-- Read the actual code in the failure path; follow the data/control flow back from the symptom to the decision that's wrong.
-- Ask "why" past the first answer: the symptom is usually downstream of the defect. Stop only when the next "why" leaves the code you control.
-- Note every contributing layer — a partial fix on one layer leaves the bug alive on another.
+2. Minimize the repro  
+   - Trim inputs, config, callers, and data until only load-bearing elements remain.  
+   - Confirm the trimmed version still triggers the bug.  
+   - Use the minimal version as the regression test.  
 
-## Step 3 — Diagnose out loud
-Before editing, state the root cause explicitly: *"The bug is X, because Y; the symptom Z is downstream of it."* If you can't articulate the mechanism, you haven't found the root cause — return to Step 2. This sentence makes the fix reviewable and becomes the **why** in Step 6's log.
+3. Hypothesize and trace root causes  
+   - Generate 3-5 falsifiable hypotheses (e.g., "If X is broken, changing Y will fix it").  
+   - Trace the failure path through code, data, and layers, ask "why" past the first answer.  
+   - Rank hypotheses by likelihood and testability.  
 
-## Step 4 — Fix the root cause (no band-aids)
-Apply the fix at the root, per the fix-quality spectrum:
+4. Instrument and test  
+   - Use debuggers, targeted logs (tagged so they are easy to remove), or probes to test predictions.  
+   - Avoid "log everything", focus on boundaries between hypotheses.  
+   - For performance bugs, measure first (timing, profiler), then bisect.  
 
-> cheap/band-aid **(forbidden)** < inexpensive-but-effective *(acceptable when a full fix isn't warranted)* < full-and-complete **(the default aim)**
+5. Diagnose out loud  
+   - State the root cause: "The bug is X because Y; symptom Z is downstream."  
+   - If the mechanism isn't clear, return to tracing.  
 
-- **Never** present a symptom-suppressing fix as the solution. Don't even offer the cheap option in a list — surfacing "just silence it" as a lightweight alternative is itself the dodge.
-- **Keep signals honest.** Exit codes, error states, and statuses must reflect what actually happened. Never make something *report* success it didn't achieve.
-- Fix every layer Step 2 surfaced, not just the one nearest the symptom.
+6. Fix the root cause (no band-aids)  
+   - Apply the fix at the correct layer, never suppress symptoms.  
+   - Ensure exit codes, errors, and statuses reflect real outcomes.  
+   - Fix all layers identified in tracing, not just the symptom.  
 
-## Step 5 — Verify empirically (observe, don't assert)
-Re-run the Step 1 reproduction and **watch it pass**. Claiming a fix works without observing it is not allowed.
-- Confirm the original symptom is gone AND check for regressions in the surrounding behavior.
-- Verify the **real outcome** — response bodies not just HTTP status, actual file contents not just exit 0, behavior in the app not just a green test.
-- If a test exists or is cheap to add, add one that fails before / passes after — it locks the fix in.
-- If verification is impossible in this environment (needs a device/browser you don't have), say so explicitly rather than implying success.
-- **Persistence-class fix** (codesign prompt, keychain/nightly auth, launchd plist, login/auto-launch) — "works now" isn't done; verify across a **fresh reboot or a new terminal launch**, since these recur only on the next cold start (#524).
+7. Verify empirically  
+   - Re-run the red-capable check, watch it pass.  
+   - Confirm the original symptom is gone and no regressions exist.  
+   - Verify real outputs (response bodies, file contents, app behavior), not just status.  
+   - Clean up debug logs and harnesses.  
 
-## Step 6 — Route the lesson (capture in the moment)
-Apply the test: *"would this bite a future session?"* Route by reusability:
+8. Route the lesson
+   - Ask what let this bug in, and put the answer where it will fire next time: the regression test (always, from step 2), a lint or type rule, a line in the project's agent notes (CLAUDE.md or AGENTS.md), or an edit to the skill that should have caught it.
+   - A design choice behind the fix gets a decision record in `docs/decisions/`.
+   - Write the root cause and the lesson in the commit message body.
+   - Skip only for trivial typos.
 
-| Lesson type | Destination |
-|---|---|
-| Reusable technical gotcha | `ClaudeCode/memory/feedback_*.md` + MEMORY.md index line |
-| Design-level decision | a Decision Record (`docs/process/decisions/`) |
-| One-off but real | the commit message / Scribe daily log |
-| Trivial typo fixed instantly | nothing |
+9. Make it catchable
+   - If the bug could return silently in production, add a health check or alert for its symptom.
+   - If it cannot be detected automatically, say why in the commit message.
 
-**Why in the moment:** a bug fixed before commit leaves NO git trace — the close roll-up structurally cannot surface it. Only you, now, can record it.
+## Done when  
+- The bug is fixed at the root cause.  
+- The fix is verified with a passing check.  
+- The lesson is routed (a test, a rule, a note, or a skill edit).  
+- A regression check exists, or the reason it cannot is written down.  
 
-**Always, in addition to the routing above — log the fix to the fixes ledger (#3124):**
-```bash
-python3 scripts/fix-capture.py record --class <kebab-mistake-class> --root-cause "<the why from Step 3>"   --lesson "<one line>" --prevention "<framework-level change applied>" --prevention-kind hook|test|healthcheck|lint|schema|doc-rule|memory|refactor|none   --task '#NNN' --files a.py,b.py
-```
-`--prevention-kind none` is honest and allowed; it is the signal self-review keys on: a class fixed twice with no prevention is a framework gap, not bad luck. `python3 scripts/fix-capture.py report` shows recurrence.
+Front half adapted from mattpocock/skills diagnosing-bugs (MIT).
+<!-- /public-skill -->
 
-## Step 6.5 — Register a regression check (close the self-heal loop — non-optional)
-A fix without a detector can silently come back. Apply the test: *"could a command tell me this bug is back?"*
+## In Metis
 
-- **Yes → register it now:** write a shell command that exits non-zero on the broken state you just fixed, then
-  ```bash
-  scripts/add-healthcheck.py <kebab-name> --cmd "<test>" --bug-ref "#NNN-or-commit" \
-    --fail-detail "<what's wrong when it trips>" --action "<how to fix>"
-  ```
-  It test-runs the command, registers it in `docs/process/state/health-checks.json`, and the daily self-heal harness then catches any regression (→ worklist, or `--tier ant` to ping Ant). This is the governing-artifact destination for "this should be caught automatically" ([self-heal-protocol.md](../../docs/process/self-heal-protocol.md)).
-- **No (not mechanically detectable) → record the gap so it isn't lost:** `scripts/add-healthcheck.py <name> --gap "why it can't be auto-detected"`.
-- **Already covered** by an existing self-heal check → nothing to add.
+Where a step above is generic, this section says how it runs here; on any conflict this section wins.
 
-Skip only for a trivial typo. A `feedback_*` memo records the lesson for a *future reader*; a self-heal check enforces it for a *future run* — most real bugs warrant both.
-
-## Filing
-`/fix` applies the fix inline — it does NOT commit. Leave the commit to `/checkpoint`, which stages the fix + any new `feedback_*`/DR under the sync lock. If the bug maps to a governed `#NNN`, update its state when done.
+- Model-invoked: run it whenever something is broken, without waiting for /fix. Debugging stays inline Claude work (the runtime-debugging exception to <<MACHINE_1_ID>> routing); a research sub-question may go to scout.
+- Redact as you go: write `<REDACTED>` for auth headers and tokens in anything you show, and drive loops from env vars.
+- Pre-flight: an external-service failure (MS365, Notion, ClickUp, an auth flow) means grep the memory index and archive for the service name before the first live retry.
+- Step 1: the full menu of check types with when-to-use is in [CATALOGUE.md](CATALOGUE.md). For a remote-access failure, prove the failing layer from both sides (client to service and host-local to service) before widening a bind address, CORS or auth policy, firewall or LaunchAgent environment. Unreproducible = a logged task with the attempts, never a guessed patch.
+- Step 2: show the ranked hypotheses in your visible reply before testing; do not block on them.
+- Step 4: tag debug lines with a unique prefix such as `[FIX-a4f2]`; cleanup is `grep -rn '\[FIX-<tag>\]'` returning nothing.
+- Step 6: no correct seam for a regression test is a finding (an architecture signal), recorded instead of a shallow test.
+- Step 7: a persistence-class fix (codesign prompt, keychain or nightly auth, launchd plist, login or auto-launch) is verified across a fresh reboot or new terminal launch.
+- Step 8 destinations: a reusable gotcha goes to a `feedback_*` memory file plus its MEMORY.md line; a design decision goes to a decision record in `docs/process/decisions/`. Always also log to the fixes ledger:
+  `python3 scripts/fix-capture.py record --class <kebab-class> --root-cause "<why>" --lesson "<one line>" --prevention "<change applied>" --prevention-kind hook|test|healthcheck|lint|schema|doc-rule|memory|refactor|none --task '#NNN' --files a.py,b.py`
+  (`python3 scripts/fix-capture.py report` shows recurrence; a class fixed twice with no prevention is a framework gap).
+- Step 9: register the detector with `scripts/add-healthcheck.py <name> --cmd "<test>" --bug-ref "#NNN" --fail-detail "<what>" --action "<how to fix>"` (lands in `docs/process/state/health-checks.json`, run by the daily self-heal harness), or record the gap with `--gap "<why>"`.
+- `/fix` does not commit: `/checkpoint` does. Update the governed task's state when done.

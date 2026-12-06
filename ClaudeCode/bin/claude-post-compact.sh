@@ -30,6 +30,7 @@ LEDGER="$HOME/.openclaw/session-ledgers/${session_id}.jsonl"
 
 export POSTCOMPACT_WORKING_CTX="$WORKING_CTX"
 export POSTCOMPACT_LEDGER="$LEDGER"
+export POSTCOMPACT_CHECKPOINT="${PRECOMPACT_STATE_DIR:-$HOME/.openclaw/state/precompact-checkpoints}/${session_id}.json"
 
 # Everything below is best-effort and read-only — it must NEVER break the session start.
 # We capture python's stdout into a var so we can (1) emit it verbatim to context and
@@ -100,6 +101,24 @@ if rows:
         "where they conflict; resume from the latest Next/Asks):\n" + "\n".join(lines)
     )
 
+# Layer 3 — uncommitted work snapshotted right before this compaction (hook-precompact-checkpoint.py)
+ck_path = os.environ.get("POSTCOMPACT_CHECKPOINT", "")
+try:
+    with open(ck_path) as f:
+        ck = json.load(f)
+except (OSError, ValueError):
+    ck = {}
+if ck.get("count"):
+    shown = ck.get("files") or []
+    more = ck["count"] - len(shown)
+    parts.append(
+        f"UNCOMMITTED WORK AT COMPACTION: {ck['count']} path(s) in {ck.get('repo', '?')} were "
+        f"uncommitted. All are saved in snapshot {ck.get('snapshot', '?')[:12]} "
+        f"(git show {ck.get('snapshot', '?')[:12]}:<path> restores one). Before new work, bank the "
+        "ones that are YOURS with /checkpoint (explicit pathspecs); leave other sessions' files "
+        "alone.\n" + "\n".join(f"  {p}" for p in shown) + (f"\n  …and {more} more" if more > 0 else "")
+    )
+
 if not parts:
     raise SystemExit(0)
 
@@ -115,7 +134,7 @@ rc=$?
 
 # (1) Inject into the resumed context — stdout only, nothing else.
 printf '%s' "$out"
-# (1b) The END-OF-TURN CONTRACT (Ant 2026-10-12). UserPromptSubmit does not fire on the
+# (1b) The END-OF-TURN CONTRACT (the owner 2026-10-12). UserPromptSubmit does not fire on the
 #      compaction-continuation turn, so the contract that every other turn carries was
 #      missing exactly here (1 of 14 such turns had it; 5 of 25 unanswered stops since the
 #      gate repair were these turns). Same text as hook-turn-contract.sh, plain stdout.

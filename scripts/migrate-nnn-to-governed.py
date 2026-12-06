@@ -22,6 +22,9 @@ import json
 import re
 import sys
 from pathlib import Path
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "lib"))
+from tier1_state_io import dump_json, tasks_lock  # noqa: E402  atomic write (#511, #14320) + board flock (#14655)
 
 ROOT = Path(__file__).resolve().parent.parent
 QUEUE_MD = ROOT / "docs/process/task-queue.md"
@@ -244,6 +247,13 @@ def main():
             continue  # non-archived terminal tasks stay as historical markdown
         parsed.append(t)
 
+    # #14655: load -> append -> write is one window under the board flock, so a concurrent
+    # governed update between our read and our write cannot be silently dropped by this rewrite.
+    with tasks_lock(TASKS_PATH):
+        _merge_into_board(args, parsed, archived_ids)
+
+
+def _merge_into_board(args, parsed, archived_ids):
     doc = json.loads(TASKS_PATH.read_text())
     existing = {t["taskId"] for t in doc["tasks"]}
 
@@ -278,7 +288,7 @@ def main():
             t["verificationMethod"] = "retroactive"
         doc["tasks"].append(t)
     doc["updatedAt"] = now
-    TASKS_PATH.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    dump_json(TASKS_PATH, doc)
     print(f"\nWrote {len(to_add)} tasks to {TASKS_PATH.relative_to(ROOT)}")
 
 

@@ -177,6 +177,17 @@ def unified_diff(old_text: str, new_text: str, from_name: str, to_name: str) -> 
     )
 
 
+STALE_NOTE = " ⚠️ stale (no recent movement)"
+
+
+def projection_diff(old: str, new: str, name: str) -> str:
+    """Diff for the staleness gate. STALE_NOTE depends on the host's date (it flips at midnight and
+    differs between a UTC runner and a PST host), so it alone never counts as a change (#18458)."""
+    if old.replace(STALE_NOTE, "") == new.replace(STALE_NOTE, ""):
+        return ""
+    return unified_diff(old, new, name, f"{name} (projected)")
+
+
 def validate_tasks_doc(tasks_doc):
     tasks = tasks_doc.get("tasks")
     if not isinstance(tasks, list):
@@ -267,6 +278,8 @@ def render_queue(tasks_doc):
                 out.append(f"  - First step: {task['firstStep']}\n")
             if task.get("planRef"):
                 out.append(f"  - Plan ref: `{task['planRef']}`\n")
+            if task.get("references"):
+                out.append("  - References: " + ", ".join(f"`{x}`" for x in task["references"]) + "\n")
 
             for label, key in [
                 ("Current step", "currentStep"),
@@ -279,11 +292,16 @@ def render_queue(tasks_doc):
                 if value:
                     out.append(f"  - {label}: {value}\n")
 
+            if task.get("prerequisites"):
+                out.append(f"  - Prerequisites: {', '.join(task['prerequisites'])} (claimable when all are done)\n")
+
             ww = task.get("wakeWhen")
             if ww:
                 wt = ww.get("type")
                 cond = (f"at {ww.get('at')}" if wt == "time"
-                        else f"check `{ww.get('cmd', '')}`" if wt == "check" else str(ww))
+                        else f"check `{ww.get('cmd', '')}`" if wt == "check"
+                        else f"meeting {ww.get('date')} notes (backstop {ww.get('by')})" if wt == "meeting"
+                        else str(ww))
                 act = (task.get("wakeAction") or {}).get("kind") or "dispatch"
                 out.append(f"  - Wake when: {wt} — {cond} → auto-{act} (task-wake sweep)\n")
 
@@ -309,7 +327,7 @@ def render_live(focus_doc):
     out.append("## Current state\n")
     out.append(f"- **Now working on:** {focus_doc.get('focusSummary', '')}\n")
     out.append(f"- **Mode:** {focus_doc.get('mode', '')}\n")
-    out.append(f"- **Waiting on Ant?:** {'yes' if focus_doc.get('waitingOnAnt') else 'no'}\n")
+    out.append(f"- **Waiting on the owner?:** {'yes' if focus_doc.get('waitingOnAnt') else 'no'}\n")
     blocker = focus_doc.get("blockerSummary")
     out.append(f"- **Blocker:** {blocker if blocker else 'none'}\n\n")
     out.append("Authority note:\n")
@@ -510,7 +528,7 @@ def render_projects(projects_doc) -> str:
                     if pb:
                         parts.append(f"{pb} paused/blocked")
                     count_str = ", ".join(parts) or "—"
-                    stale_note = " ⚠️ stale (no recent movement)" if d["stale_signal"] else ""
+                    stale_note = STALE_NOTE if d["stale_signal"] else ""
                     out.append(f"- **{name}** — {count_str}{cam_note}{stale_note}\n")
             out.append("\n")
 
@@ -633,7 +651,7 @@ def main():
         for path, new_body in targets:
             old = read_text_if_exists(path)
             new = replace_governed_section(old, new_body)
-            d = unified_diff(old, new, str(path), f"{path} (projected)")
+            d = projection_diff(old, new, str(path))
             if d:
                 any_diff = True
                 print(d, end="" if d.endswith("\n") else "\n")

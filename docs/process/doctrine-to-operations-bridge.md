@@ -1,3 +1,30 @@
+---
+title: Doctrine-to-Operations Bridge
+type: process
+tags: [process, decision]
+related:
+- docs/process/agent-operating-loop.md
+- docs/process/agent-operational-doctrine-shared.md
+- docs/process/decision-doctrine.md
+- docs/process/discord-coordination-model.md
+- docs/process/live-status.md
+- docs/process/multi-agent-collaboration-model.md
+- docs/process/orchestration-model.md
+- docs/process/<<MACHINE_2_ID>>-anti-drift-contract.md
+- docs/process/<<MACHINE_2_ID>>-execution-evidence-gate.md
+- docs/process/<<MACHINE_2_ID>>-memory-architecture-v2.md
+- docs/process/<<MACHINE_2_ID>>-operating-model.md
+- docs/process/<<MACHINE_2_ID>>-recall-protocol.md
+- docs/process/<<MACHINE_2_ID>>-session-continuity-and-rollover.md
+- docs/process/<<MACHINE_2_ID>>-task-lifecycle-protocol.md
+- docs/process/<<MACHINE_2_ID>>-timeout-and-blocked-state-policy.md
+- docs/process/task-queue.md
+- docs/process/task-state-contract.md
+- docs/process/tier1-governed-state-model.md
+- docs/process/tier1-state-files-spec.md
+- docs/process/tier1-update-contract.md
+code: [workspace/AGENTS.md, workspace/SOUL.md]
+---
 # Doctrine-to-Operations Bridge
 
 Last updated: 2026-06-06

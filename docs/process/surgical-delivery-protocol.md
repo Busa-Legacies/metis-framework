@@ -1,3 +1,10 @@
+---
+title: Surgical Delivery Protocol
+type: process
+tags: [process, protocol]
+related: []
+code: [scripts/git-lock.sh, scripts/merge-lease-state.sh, scripts/merge-taskstate.py, scripts/openclaw-git-sync.sh]
+---
 # Surgical Delivery Protocol
 
 Last updated: 2026-06-05 11:30 PDT

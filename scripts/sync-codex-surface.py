@@ -108,6 +108,7 @@ Codex instructions:
 - Load any bundled reference files from the same skill directory only when the workflow calls for them.
 - Apply Codex-specific runtime policy from `docs/process/codex-launch-policy.md`.
 - Claim governed work as `codex` when the workflow needs a lease.
+- Place this workflow in the pipeline order of `docs/process/idea-to-execution-pipeline.md`; skip a suggested step only with `Skipped <skill>: <reason>`.
 - Follow `AGENTS.md` and `ClaudeCode/codex/instructions.md` for shared doctrine, verification, and sign-off.
 
 Now execute the workflow described in `{w.source_rel}` using `$ARGUMENTS` as the user's request.
@@ -306,7 +307,12 @@ def main() -> int:
 
     ensure_repo_skill_links(expected, args.check, actions, errors)
     ensure_legacy_skills_link(args.check, actions, errors)
-    if not args.skip_user_home:
+    # A linked worktree (.git is a file) must not repoint $CODEX_HOME at itself: the
+    # links would dangle once the worktree is removed (2026-10-13, all 28 hijacked).
+    in_worktree = (ROOT / ".git").is_file()
+    if in_worktree and not args.skip_user_home:
+        actions.append("SKIP user-home links (linked worktree; the main checkout owns them)")
+    elif not args.skip_user_home:
         ensure_user_skill_links(expected, args.check, actions, errors)
     sync_prompts(expected, args.check, args.force, actions, errors)
 

@@ -16,9 +16,9 @@
 # Example:
 #   scripts/close-boundary-advance.sh workspace/memory/2026-06-06.md
 #
-# Exit 0 = boundary written (closed-at: SHA appended to log).
-# Exit 1 = loop exceeded MAX_ITERS — prints what to do next.
-# Exit 2 = daily log not found or bad arguments.
+# Exit 0 = boundary written AND committed (closed-at: SHA appended to log and committed under scripts/git-lock.sh).
+# Exit 1 = loop exceeded MAX_ITERS OR commit failed — prints what to do next.
+# Exit 2 = daily log not found or bad arguments OR git-lock.sh / close-push.sh missing.
 
 set -euo pipefail
 
@@ -38,15 +38,30 @@ if [[ ! -x "$GAP_CHECK" ]]; then
     exit 2
 fi
 
+# Pin the range end once: commits landing during a slow check belong to the next close.
+TARGET_SHA="$(git rev-parse HEAD)"
+export ROLLUP_UPTO="$TARGET_SHA"
+
 iter=0
 while [[ $iter -lt $MAX_ITERS ]]; do
     iter=$((iter + 1))
 
     if "$GAP_CHECK" 2>/dev/null; then
         # Clean — write boundary immediately (tight window minimises race).
-        BOUNDARY_SHA="$(git rev-parse HEAD)"
+        BOUNDARY_SHA="$TARGET_SHA"
         echo "closed-at: $BOUNDARY_SHA" >> "$LOG_FILE"
-        echo "[boundary-advance] OK (iter $iter) — closed-at: $BOUNDARY_SHA written to $LOG_FILE"
+        LOG_DAY="$(basename "$LOG_FILE" .md)"
+        if [[ -x "$REPO_ROOT/scripts/git-lock.sh" && -x "$REPO_ROOT/scripts/close-push.sh" ]]; then
+            if "$REPO_ROOT/scripts/git-lock.sh" run sh -c "git commit -q -m 'end: daily-log boundary marker $LOG_DAY' -- '$LOG_FILE' && '$REPO_ROOT/scripts/close-push.sh'"; then
+                echo "[boundary-advance] OK (iter $iter) — closed-at: $BOUNDARY_SHA committed in $(git rev-parse --short HEAD) for $LOG_FILE"
+            else
+                echo "[boundary-advance] ERROR: marker appended but NOT committed to $LOG_FILE — run: scripts/git-lock.sh run sh -c \"git commit -m 'end: boundary marker' -- $LOG_FILE && scripts/close-push.sh\"" >&2
+                exit 1
+            fi
+        else
+            echo "[boundary-advance] ERROR: $REPO_ROOT/scripts/git-lock.sh or $REPO_ROOT/scripts/close-push.sh not found or not executable" >&2
+            exit 2
+        fi
         exit 0
     else
         # Gaps found — auto-attribute and loop.

@@ -168,7 +168,7 @@ def collect(buckets: dict, task_details: dict) -> tuple[dict, list, list]:
 
     for t in buckets.get("blocked", []):
         status = "ant" if is_ant_gated(t.get("blocker", "")) else "block"
-        note = "waiting on Ant" if status == "ant" else _short_blocker(t.get("blocker", ""))
+        note = "waiting on the owner" if status == "ant" else _short_blocker(t.get("blocker", ""))
         add(t["label"], t.get("id"), t.get("priority"), t.get("owner", ""), status, note)
 
     # Recommendation: highest-priority READY task across all lanes.
@@ -246,7 +246,7 @@ def render(lanes: dict, held: list, rec, machine: str, width: int,
     L.append(bar)
     if rec:
         L.append(f" ▶ RECOMMENDED: {rec['id']} {rec['label']}  ({rec['prio']})  —  claim with /next or  claim {rec['id'].lstrip('#')}")
-    L.append(" legend: [READY] free · [BLOCK] dep unmet · [ ANT ] needs Ant · [HELD!] you already hold")
+    L.append(" legend: [READY] free · [BLOCK] dep unmet · [ ANT ] needs the owner · [HELD!] you already hold")
     L.append(bar)
     return "\n".join(L)
 

@@ -1,3 +1,23 @@
+---
+title: Task Pickup & Lifecycle Standard
+type: process
+tags: [process, tasks, sessions, protocol]
+related:
+- docs/process/agent-checkout-protocol.md
+- docs/process/agent-operating-loop.md
+- docs/process/<<MACHINE_2_ID>>-task-lifecycle-protocol.md
+- docs/process/project-live-status.md
+- docs/process/task-state-contract.md
+code:
+- workspace/memory/working-context.md
+- workspace/state/OPEN_TASKS.md
+- scripts/agent-work.py
+- scripts/free-work.py
+- scripts/git-lock.sh
+- scripts/project-workspace.py
+- scripts/render-tier1-state.py
+- scripts/update-tier1-state.py
+---
 # Task Pickup & Lifecycle Standard
 
 The **concrete, tool-grounded** standard for how an agent session (primarily Claude
@@ -65,7 +85,7 @@ Within a project (and in `--flat`), tasks bucket for *this machine* as before:
    or correct canonical if the projection is right): do not pick from a drifted list.
 3. Rank projects by the board order, then `FREE` within them by leverage, not list
    order: P1 before P2; unblocks-others before standalone; finishable-this-session
-   before open-ended. Surface the top 2–3 to Ant as a readable chat list (not
+   before open-ended. Surface the top 2–3 to the owner as a readable chat list (not
    AskUserQuestion chips) and let him choose, unless he's already delegated the choice.
 4. Sibling presence in a project is an invitation, not a conflict: join and split
    its task list; the task-level lease keeps you off each other's work.
@@ -109,7 +129,7 @@ shared state should present it (see Phase 3). See
 [`agent-checkout-protocol.md`](agent-checkout-protocol.md) §Fencing tokens.
 
 **Take-over rule:** only `--steal` a live lease when the holder is verifiably
-unreachable/capped *or* Ant explicitly says take it over. A task that is merely
+unreachable/capped *or* the owner explicitly says take it over. A task that is merely
 `queued` (no live lease) is not a steal, just claim it. After claiming, set
 `tasks.json` `state: in_progress`, `owner: claude`, and a real `currentStep`.
 
@@ -198,7 +218,7 @@ Selection order, all else equal:
 1. Anything you just *unblocked* for another session (clear it so they can move).
 2. Highest priority `FREE FOR <this-machine>`.
 3. Finishable-this-session over open-ended, when priority ties.
-4. Defer paused-project work (e.g. trading bot is P3/paused) unless Ant re-prioritizes.
+4. Defer paused-project work (e.g. trading bot is P3/paused) unless the owner re-prioritizes.
 
 ## Quick reference
 
@@ -243,10 +263,10 @@ This standard is working when:
 - done claims carry evidence and survive interruption;
 - the next task is always chosen from a fresh assessment, not a stale mental model.
 
-## Human-gated board fallback (standing directive, Ant 2026-06-06)
+## Human-gated board fallback (standing directive, the owner 2026-06-06)
 
 When the project board offers no agent-runnable free work (everything blocked on
-Ant's OAuth/logins/presence/decisions), do **not** idle and do not ask "what next".
+the owner's OAuth/logins/presence/decisions), do **not** idle and do not ask "what next".
 Default to, in order:
 
 1. **Bot algorithms + accuracy**: trading-backend alpha/sizing/regime work and
@@ -258,5 +278,5 @@ Default to, in order:
    coverage, validation harnesses.
 
 Claim through the normal flow (join + claim-next/claim). Park the human gates in
-working-context `## Blockers`; surface to Ant as explicit asks (R8) only when he can
+working-context `## Blockers`; surface to the owner as explicit asks (R8) only when he can
 act on them.

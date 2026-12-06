@@ -1,3 +1,11 @@
+---
+title: Deck Brief & Direction Protocol
+type: design
+tags: [design, morph-presentations, protocol]
+related:
+- docs/design/morph-presentations/README.md
+code: [scripts/review.sh]
+---
 # Deck Brief & Direction Protocol
 
 Every deck starts from a **brief**, not a blank engine. This is the standard intake that makes theme, content, and visuals intentional: fill it in (or answer it conversationally) *before* building. It pairs with the morph engine in [`/decks/`](../../../decks/) and the teardown in [`README.md`](README.md).

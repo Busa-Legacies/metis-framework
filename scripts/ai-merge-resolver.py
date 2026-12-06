@@ -4,7 +4,7 @@
 Invoked by openclaw-git-sync.sh ONLY at the point where the deterministic layers
 (leasestate/taskstate merge drivers + rerere) have already run and a genuine,
 novel conflict remains in code/text files. Today that path fail-soft aborts and
-pages a human. Ant is not a programmer and cannot review conflicting code; the
+pages a human. the owner is not a programmer and cannot review conflicting code; the
 agent that authored both sides can. This resolves the conflict honoring both
 sides' intent, then proves the result before letting the daemon push it.
 
@@ -59,6 +59,21 @@ RESOLVABLE_EXT = {
     ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".sh", ".bash",
     ".md", ".txt", ".yml", ".yaml", ".toml", ".css", ".html", ".env", ".template",
 }
+# The sync daemon's own execution surface: files it, its merge drivers, or the git hooks run as
+# the daemon user holding the fleet's push credential (security audit 2026-10-08 finding 10,
+# #8195). An LLM-authored resolution here would ship fleet-wide through self-redeploy on the
+# next tick, so these always defer to a human however well the gates below score them.
+DAEMON_SURFACE_PREFIXES = (
+    "scripts/openclaw-git-sync.sh", "scripts/lib/", "scripts/merge-", "scripts/git-hooks/",
+    "scripts/ai-merge-resolver.py", "scripts/autosync_prepush_gate.py", "scripts/git-sync-",
+    "scripts/git-lock.sh", "ClaudeCode/hooks/",
+)
+
+
+def on_daemon_surface(path: str) -> bool:
+    return path.startswith(DAEMON_SURFACE_PREFIXES)
+
+
 CONFLICT_RE = re.compile(r"^(<<<<<<< |=======$|>>>>>>> )", re.M)
 BEGIN, END = "<<<RESOLVED_BEGIN>>>", "<<<RESOLVED_END>>>"
 AI_TIMEOUT = 240
@@ -425,6 +440,8 @@ def main():
         driver = _declares_merge_driver(repo, f)
         if driver:
             ineligible.append(f"{f} (declares merge driver '{driver}' — driver gap, not an AI guess)")
+        elif on_daemon_surface(f):
+            ineligible.append(f"{f} (sync-daemon execution surface — never AI-resolved)")
         elif Path(f).suffix not in RESOLVABLE_EXT:
             ineligible.append(f"{f} (unresolvable file type)")
     if ineligible:

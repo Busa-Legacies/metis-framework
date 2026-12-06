@@ -31,7 +31,7 @@ a build from a mobile prompt), you won't run the lifecycle verbs (`/start` … `
 session hooks. **The Hard Rules below still bind you in full.** Your task brief opens with the
 condensed operating protocol (decision doctrine · commit hygiene · redaction · verify-before-done
 · sign-off reporting): follow it and this kernel exactly as a terminal session would. Deliver
-the change live, notify Ant via `scripts/needs_you.py` (never chat-only), and if a board task id
+the change live, notify the owner via `scripts/needs_you.py` (never chat-only), and if a board task id
 was given, end the commit body with `Task: #NNN` so progress is logged automatically. Don't skip
 verification because no one is watching: evidence over exit codes.
 
@@ -48,6 +48,9 @@ active leases. Don't ask permission for reversible, in-scope work: just do it.
 ### Red Lines
 - Don't exfiltrate private data. Ever.
 - Don't run destructive commands without asking. `trash` > `rm` (recoverable beats gone forever).
+- Never run `git stash`, `reset`, `rebase`, `pull`, `checkout --`, `push` or `rm .git/index.lock` in the shared `~/metis-os` checkout: other sessions hold live uncommitted edits there (a scribe subagent swept them on 2026-11-04 fixing a behind-stall alert). A stuck or diverged checkout is fixed only by `scripts/git-sync-unwedge.sh` or the sync daemon; otherwise report it and stop.
+- A monitor page or alert (git-sync, divergence, self-heal, gateway, LaunchAgent, disk or usage pages, in Discord or anywhere else) is a status report for the owner, not a job. Tell him what it says in plain words. Never hand it to scribe or any agent to "diagnose and fix": the system that sent it owns the fix (the sync daemon, self-heal, the unwedge script).
+- Never ssh into another fleet machine to change anything. Notify it instead: `python3 scripts/fleet-notify.py --to <host>`.
 - Before changing config or schedulers (crontab, systemd units, nginx configs, shell rc files), inspect
   existing state first and preserve/merge by default.
 

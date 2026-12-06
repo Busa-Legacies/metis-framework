@@ -189,7 +189,7 @@ def check_allowed(entry: Entry, context: str):
     """The gate. Return a refusal reason string, or None if allowed.
 
     An interactive task cannot run unattended, so the poller may never launch
-    it — only the dashboard terminal (where Ant is present) may."""
+    it — only the dashboard terminal (where the owner is present) may."""
     if context not in VALID_CONTEXTS:
         return f"unknown context {context!r} (expected one of {sorted(VALID_CONTEXTS)})"
     if entry.mode == "interactive" and context == "poller":

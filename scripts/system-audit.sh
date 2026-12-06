@@ -30,7 +30,7 @@ CLAUDE_BIN="${CLAUDE_BIN:-claude}"
 # Headless jobs must PIN their model — an unpinned `claude -p` inherits the
 # interactive default from ~/.claude/settings.json, which can silently jump to a
 # premium tier (2026-07-04: fable-5[1m] default made this audit + its subagent
-# fan-out eat ~75% of a 5h window before Ant woke). Sonnet is the routing-standard
+# fan-out eat ~75% of a 5h window before the owner woke). Sonnet is the routing-standard
 # tier for headless workhorse jobs (model-effort-and-routing-standard.md).
 AUDIT_MODEL="${AUDIT_MODEL:-sonnet}"
 # Gate the sign-off Stop hook off for this unattended session (#512).
@@ -96,10 +96,10 @@ discord_post() {
     -d "{\"content\": \"$msg\"}" > /dev/null || true
 }
 
-# Repoint the audit onto the ops pool so this scheduled full-repo pass doesn't drain the
-# interactive 5h/weekly window (#1345). Override with CLAUDE_SPAWN_ACCOUNT (default ops);
-# 'personal' keeps the ambient login. Applied before the budget band so the personal-window
-# SKIP is bypassed when we're spending ops (ops has its own headroom).
+# Task 16775: the owner moved this audit back to the Example seat on 2026-11-18, so no scheduled
+# job depends on the Personal or Max plans and both can be downgraded. Set unconditionally so
+# an inherited capability cannot send the audit to another account.
+export CLAUDE_JOB_CAPABILITY="example"
 source "$SCRIPT_DIR/lib/claude-account.sh"
 claude_account_apply
 [ "$CLAUDE_SPAWN_ACCOUNT_ACTIVE" != "personal" ] && echo "system-audit: Claude on account $CLAUDE_SPAWN_ACCOUNT_ACTIVE"
@@ -148,6 +148,8 @@ component: the OpenClaw multi-agent framework, the FastAPI dashboard
 (projects/dashboard), the trading bot (projects/trading-bot), the
 scripts/ automation + LaunchAgents, the git auto-sync machinery, the memory/RAG
 layer, and the docs/process governance (tasks.json, task-queue.md, leases).
+Out of scope: do not open Example company material (any path or file named for
+Example, meeting notes, or customer data). This run is not approved to read it.
 
 Read CLAUDE.md, AGENTS.md, docs/process/ for context first, then sample the code.
 Focus on finding REAL, HIGH-VALUE issues, ranked by impact:

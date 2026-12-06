@@ -293,7 +293,7 @@ def check_I15(last_assigned, doc_ids: list) -> list:
     """Counter runaway — the inverse of I6. lastAssigned far ABOVE the highest id
     that actually exists means ids are being burned without tasks: the 2026-07-08
     sandbox leak (#678) jumped the counter 648->901 and 234 ids vanished, unnoticed
-    until Ant asked why numbering skipped from the 600s to the 900s (#679).
+    until the owner asked why numbering skipped from the 600s to the 900s (#679).
 
     Measured in LANE STEPS so the strided allocator's designed skips don't read as a
     burn. That still catches #678 — 233 raw ids is ~46 lane steps at M=5, well over
@@ -731,15 +731,34 @@ def resolve_lease_task_strict(lease: dict, tasks_by_id: dict):
 
 def _release_action(inv_id: str, lease: dict, reason: str):
     cid = lease.get("claimId")
-    if not cid:
-        return None  # no claim id → nothing agent-work.py unclaim can target
-    return {
-        "inv": inv_id,
-        "action": "release-lease",
-        "claimId": cid,
-        "label": lease_label(lease),
-        "reason": reason,
-    }
+    if cid:
+        return {
+            "inv": inv_id,
+            "action": "release-lease",
+            "claimId": cid,
+            "label": lease_label(lease),
+            "reason": reason,
+        }
+    # `agent-work.py checkout` leases carry no claimId, only issue + fenceToken.
+    # Release those through the fenced `release` path: it refuses if a newer lease
+    # superseded this one, so a re-checkout is never clobbered. Without this, I1
+    # flagged every finished checkout lease but --fix planned nothing (2026-10-14).
+    issue, token = lease.get("issue"), lease.get("fenceToken")
+    if isinstance(issue, int) and token is not None:
+        return {
+            "inv": inv_id,
+            "action": "release-lease",
+            "claimId": None,
+            "issue": issue,
+            "fenceToken": int(token),
+            "label": lease_label(lease),
+            "reason": reason,
+        }
+    return None  # neither a claim id nor issue+fence → nothing agent-work.py can target
+
+
+def _release_target(a: dict) -> str:
+    return a["claimId"] or f"issue {a['issue']} (fence {a['fenceToken']})"
 
 
 def plan_I1_fixes(leases: list, tasks: list) -> list:
@@ -1008,10 +1027,16 @@ def apply_fixes(actions: list) -> list:
     state_changed = False
     for a in actions:
         if a.get("action") == "release-lease":
+            note = f"reconcile --fix {a['inv']}: {a['reason']}"
+            if a.get("claimId"):
+                cmd = [sys.executable, str(_AGENT_WORK), "unclaim", a["claimId"], "--note", note]
+            else:
+                cmd = [sys.executable, str(_AGENT_WORK), "release", str(a["issue"]),
+                       "--fence-token", str(a["fenceToken"]), "--note", note]
+            # Task ids are not GitHub issue numbers: keep release's label/comment
+            # calls from landing on whatever GitHub issue shares the number.
             proc = subprocess.run(
-                [sys.executable, str(_AGENT_WORK), "unclaim", a["claimId"],
-                 "--note", f"reconcile --fix {a['inv']}: {a['reason']}"],
-                capture_output=True, text=True, env=env,
+                cmd, capture_output=True, text=True, env={**env, "METIS_AGENT_WORK_NO_GH": "1"},
             )
         elif a.get("action") in ("requeue-task", "park-task"):
             # Audited backward transition; --expected-revision makes this a
@@ -1098,7 +1123,7 @@ def evaluate() -> dict:
 def _print_plan(actions: list) -> None:
     for a in actions:
         if a["action"] == "release-lease":
-            print(f"FIX {a['inv']} — release lease {a['claimId']} '{a['label']}' ({a['reason']})")
+            print(f"FIX {a['inv']} — release lease {_release_target(a)} '{a['label']}' ({a['reason']})")
         else:
             print(f"FIX {a['inv']} — {a['action']} {a['taskId']} '{a['label']}' ({a['reason']})")
 
@@ -1131,7 +1156,7 @@ def _run_fix(args) -> int:
     else:
         for r in results:
             tag = "OK  " if r["applied"] else "FAIL"
-            what = (f"released {r['claimId']}" if r["action"] == "release-lease"
+            what = (f"released {_release_target(r)}" if r["action"] == "release-lease"
                     else f"{r['action']} {r['taskId']}")
             line = f"{tag} {r['inv']} {what} '{r['label']}'"
             if not r["applied"]:

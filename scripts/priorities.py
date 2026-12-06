@@ -253,7 +253,7 @@ def cmd_next(args):
 
 def cmd_goals(args):
     rows = goal_coverage(load_tasks(), load_goals())
-    systems = _systems()
+    _systems()
     print("══ GOAL COVERAGE ══")
     print("  goal  w  sys  active  wip  blkd  done  title")
     for g in sorted(rows, key=lambda x: (x["system"], -x["weight"])):

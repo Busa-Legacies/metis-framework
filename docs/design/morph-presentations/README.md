@@ -1,6 +1,15 @@
+---
+title: 'Morph Presentations: Teardown & Build Guide'
+type: design
+tags: [design, morph-presentations, docs, runbook]
+related:
+- docs/design-guidelines.md
+- docs/design/morph-presentations/deck-brief-protocol.md
+code: [ClaudeCode/CLAUDE.md]
+---
 # Morph Presentations: Teardown & Build Guide
 
-**Scope:** How to build PowerPoint "morph" presentations in the style of **hmpt** (the TikTok designer whose free templates Ant studied). Reverse-engineered from `reference/forest-hmpt.pptx`.
+**Scope:** How to build PowerPoint "morph" presentations in the style of **hmpt** (the TikTok designer whose free templates the owner studied). Reverse-engineered from `reference/forest-hmpt.pptx`.
 **Audience:** Anyone on the team building a slick animated deck (pitch decks, Example/OpenClaw decks, content).
 **Method:** Written from the actual `.pptx` XML: every number below is extracted from the source file, not guessed.
 
@@ -157,4 +166,4 @@ On every slide except the first, inside `<p:sld>`:
 
 ---
 
-*Source file owned by Ant (Google Drive). Reference copy committed for study only.*
+*Source file owned by the owner (Google Drive). Reference copy committed for study only.*

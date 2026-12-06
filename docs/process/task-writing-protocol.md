@@ -1,3 +1,23 @@
+---
+title: Task Writing Protocol
+type: process
+tags: [process, tasks, writing, protocol]
+related:
+- docs/process/goals.md
+- docs/process/projects.md
+- docs/process/task-naming-convention.md
+- docs/process/task-pickup-and-lifecycle-standard.md
+- docs/process/task-queue.md
+- docs/process/task-state-contract.md
+code:
+- workspace/state/OPEN_TASKS.md
+- scripts/git-lock.sh
+- scripts/self-review.py
+- scripts/smoke-api-all.sh
+- scripts/task-domain.py
+- scripts/task-verify.sh
+- scripts/test-git-sync-guards.sh
+---
 # Task Writing Protocol
 
 **Version:** 1.1 (2026-06-03)

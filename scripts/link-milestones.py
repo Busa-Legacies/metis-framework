@@ -96,7 +96,7 @@ def main():
     for c in changes:
         print("  " + c)
     if not check:
-        PROJECTS.write_text(json.dumps(pdoc, indent=2) + "\n")
+        PROJECTS.write_text(json.dumps(pdoc, indent=2, ensure_ascii=False) + "\n")  # match tier1_state_io + merge driver (raw UTF-8)
         try:
             shown = PROJECTS.relative_to(ROOT)
         except ValueError:

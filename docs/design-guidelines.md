@@ -1,3 +1,22 @@
+---
+title: 'Design Guidelines: Metis OS'
+type: standard
+tags:
+- design-system
+- ui
+- accessibility
+- motion
+- core
+- design
+- runbook
+related:
+- docs/plans/PLAN-metis-command-reinvision.md
+- docs/process/list-views-standard.md
+code:
+- projects/metis-command/.impeccable/config.json
+- projects/metis-command/app/globals.css
+- projects/metis-command/lib/control-center-rooms.ts
+---
 # Design Guidelines: Metis OS
 
 **Scope:** All UI/frontend work across Metis OS: dashboards, workspace, web UIs, agent tools.  
@@ -15,18 +34,18 @@
 > the surfaces they describe. Reference: `docs/plans/PLAN-metis-command-reinvision.md`,
 > `docs/reviews/metis-os-ux-reinvision-audit-2026-06-22.md`.
 
-**Direction locked (2026-06-23): "d1: Console."** Ant picked d1 of the three W1 directions: the cleanest
+**Direction locked (2026-06-23): "d1: Console."** the owner picked d1 of the three W1 directions: the cleanest
 balance of actionable-insight density with minimal clutter. The tokens and layout below are d1's *actual*
 values (source: `docs/plans/w1-design-directions/d1-console.html`), now canonical.
 
-**Aesthetic: "Calm Focus": light, airy, editorial.** A surface Ant *wants to live in*, not a dense
+**Aesthetic: "Calm Focus": light, airy, editorial.** A surface the owner *wants to live in*, not a dense
 console he tolerates. The metric is adoption, not decoration: the UI's job is to tell him what's
 happening, what needs him, and how to act, with as little friction as possible, on desktop and phone.
 
 **The attention principle (the one rule everything else serves).** The base is calm neutral (slate on
 near-white); **color is signal, never decoration.** Two layers carry it in d1: (1) each needs-you item is
 **typed by action color** (the §0.2 taxonomy, Decide=amber, Review=blue, Unblock=rose…), so the color
-tells Ant *how* to act, not just *that* something waits; (2) the **rose `#be123c` count badge** on a room
+tells the owner *how* to act, not just *that* something waits; (2) the **rose `#be123c` count badge** on a room
 icon is the at-a-glance "something needs you here." When nothing needs him: no badges, no warm color: the
 surface rests ("All systems nominal"). *(This refines the earlier single-coral-accent draft to match what
 d1 actually does; flag if you'd rather a single global accent instead of typed action-colors.)*
@@ -50,7 +69,7 @@ The signature is **dark rail + light canvas**: not all-light. Light content is t
 (overrides §1's "dark only"); the rail is the one dark surface. A full dark theme may come later as an
 option, not the base.
 
-**Neutrals are blue-slate, never flat gray (Ant 2026-08-06).** Gray is Ant's least-favorite color and reads
+**Neutrals are blue-slate, never flat gray (the owner 2026-08-06).** Gray is the owner's least-favorite color and reads
 as unconsidered. The neutral tokens above are re-biased toward blue so even secondary/tertiary text reads as
 *chosen*. **Gray is never an accent, fill, or indicator color**, meaning is carried by brand/signal color
 (`--blue`/`--amber`/`--rose`/`--green`) or `--brand-grad`; gray only ever appears as (blue-biased) neutral
@@ -59,9 +78,9 @@ text and hairlines. Dark-theme neutral targets: `--canvas #0a1322` · `--card #1
 (+ dashboard) and **QA at ~390px in both themes** before done (§0 visual-QA gate).
 
 ### 0.2 Action-type taxonomy (new reusable primitive)
-Every item that needs Ant is **typed by the interaction it wants**, and renders the matching control
-inline. This is the core component of the reinvision: used in the Pulse briefing, inbox, and anywhere
-work surfaces to Ant. Knowing *that* something needs him is useless without knowing *how* to act.
+Every item that needs the owner is **typed by the interaction it wants**, and renders the matching control
+inline. This is the core component of the reinvision: used in the Today briefing, inbox, and anywhere
+work surfaces to the owner. Knowing *that* something needs him is useless without knowing *how* to act.
 
 | Mode | What it asks for | Inline control | Color |
 |---|---|---|---|
@@ -90,14 +109,70 @@ is retired. Real hierarchy without sprawl; let text breathe.
 Airy by default. Card padding 16–20px; 12–24px gaps between sections; max content width ~1080px so lines
 don't sprawl. White space is a feature: never pack to fill. The "mission control" north star means
 dense in **information**, not pixels: high signal per screen and status always visible, with white space
-separating the groups (Ant 2026-10-12).
+separating the groups (the owner 2026-10-12).
+
+### 0.4b Contained text needs room on every side (the owner 2026-11-17, #16370, ALL systems: Metis, Example, every platform)
+The recurring miss: text inside a shaded area, a bordered box, a chip or a button with so little padding
+that the edge looks like it is drawn **on** the text instead of **around** it. Any text that sits on its
+own fill or inside its own border gets visible room on all four sides. The sizes are fixed pixel values at normal text sizes (11-16px) on every platform.
+
+**Three fixed sizes, and nothing in between (the owner 2026-11-18: "these should be standardized, were
+implementing too much variation").** Every filled or bordered piece of text uses exactly one of these.
+A fourth value is a defect, even a roomier one.
+
+| Size | Used for | Left and right | Top and bottom | Tailwind |
+|---|---|---|---|---|
+| **Small** | Chip, badge, pill, status label, tag, `kbd`, compact button that sits inline in a row | **8px** | **4px** | `px-2 py-1` |
+| **Regular** | Button, tab, segmented option, menu row, text field, select | **12px** | **8px** (44px tall on touch) | `px-3 py-2` |
+| **Box** | Callout, alert, banner, shaded or bordered box with a sentence in it | **12px** | **12px** | `p-3` |
+| Card | Unchanged, section 0.4 | 16-20px | 16-20px | |
+
+**One exception:** a count sitting on an icon (an unread badge on a nav icon) keeps its tight badge. It is
+attached to the icon, not read as a box around text.
+
+- **Padding is never less than half the corner radius.** A fully rounded pill at the Small size keeps its text at 12px or under,
+  or the first and last letters sit inside the curve; larger pill text moves to Regular.
+- **An icon beside the text** gets a 6-8px gap and counts as content: the padding is measured from the
+  icon's edge, not the text's.
+- **Line height counts.** A chip with zero vertical padding and a tight line height fails even if the box
+  looks tall enough in the editor: measure the band of fill above the cap line and below the baseline.
+- **No room for the padding? Remove the container, do not shrink the padding.** A label that cannot afford
+  a chip becomes plain colored text (section "color is a marker"). A crowded row loses a chip before a chip
+  loses its padding.
+- **Banned on any filled or bordered text:** any padding that is not one of the three sizes. In Tailwind
+  that means `px-0`, `px-0.5`, `px-1`, `px-1.5`, `px-2.5`, `py-0`, `py-0.5`, `py-1.5` and arbitrary values;
+  in raw CSS, anything but `4px 8px`, `8px 12px` or `12px`.
+
+**The check, in any render:** you can see an unbroken band of the fill or the box's background between
+every letter and the edge, at least half the letter height at top and bottom and a full letter height at
+the sides. If the border touches or nearly touches an ascender, descender or the first letter, it fails.
+
+### 0.4c Boxes use the full width (the owner 2026-11-19, #16845, ALL systems)
+the owner, on the workout logger: "why is this so squished with so much blank space to its right". Offered a
+gap scale, he corrected: "im not talking about the padding of the cards im talking about the width of the
+cards relative to the total screen width". The rule is about width use, separate from 0.4b padding.
+
+- **A card, box or row of boxes uses the full width available to it.** Nothing sits narrow beside empty space.
+- **Boxes sharing a row split it equally** (`flex-1` or equal grid columns, each `min-w-0`) and end flush right.
+- **No space is held for a control that is not rendered.** A hidden delete, a missing badge or an empty
+  slot reserves nothing.
+- **A button or box alone on its line spans the line.** A status chip is a label, not a box: it stays
+  content-sized.
+- **A row of chips or presets fits one line as equal columns**, never one or two orphans on a second line.
+- **Every screen in a room uses the same page edge**, so cards are the same width from screen to screen.
+- **Do not over-stretch.** A lone short-number input, or a value box in a label-and-value settings row,
+  is sized to its content; value boxes in a column share one right edge with the text right-justified.
+- **Fixed gaps:** 8 between rows in a list, 16 between cards.
+
+**The check, at phone width:** every bordered or filled box either reaches the content edge on the right
+or shares its row with boxes that do. Blank space to the right of a box is a fail.
 
 ### 0.5 Layout *(d1)*
-- **Front door = a briefing** (the Pulse room, RoomId `watch`), never an empty terminal. d1's briefing leads with a
+- **Front door = a briefing** (the Today room, RoomId `watch`; labeled Pulse until IA v2 Slice 2 recast it), never an empty terminal. d1's briefing leads with a
   greeting + "since you were away" line, then System chips, a Dispatch field, Needs-you, Goal progress,
   and Active agents, answering "is it running / what needs me / what's next" above the fold.
-- **Slim dark rail** (`--rail`, ~212px desktop) with two labeled groups: **Rooms** (**Pulse · Health ·
-  Money · Home · Personal · Command**, the shipped IA v2; the old **Steer / Plan / Studio / System are
+- **Slim dark rail** (`--rail`, ~212px desktop) with two labeled groups: **Rooms** (**Today · Assistant ·
+  Health · Money · Home · Learn · Personal · Command · Terminal**, the shipped IA v2; the old **Steer / Plan / Studio / System are
   NOT rooms**, they fold into **Command** as its sub-tabs) then **Context** (the **Personal ↔ Example**
   toggle, the existing binary `workspace` context, surfaced here instead of buried in Settings), plus
   Settings (a room-less utility) and a foot status line (`● All systems nominal`). Mobile: bottom tab bar.
@@ -111,8 +186,9 @@ separating the groups (Ant 2026-10-12).
 - **Cards/rows:** white on `--bg`, `--line` border, 14–16px radius, no heavy shadows (at most `0 1px 2px rgba(0,0,0,.03)`).
 - **Buttons:** neutral outline default; the *primary action of a typed item* uses that mode's color;
   the global attention/CTA uses `--attn`. Max one filled button per row.
-- **Action Queue:** the §0.2 primitive: the canonical way work is presented to Ant.
+- **Action Queue:** the §0.2 primitive: the canonical way work is presented to the owner.
 - **Confirms:** in-app `ConfirmActionButton`, never `window.confirm()` (which also breaks the aesthetic).
+- **List pages (task 9208):** any page that lists records of one kind (previews, inbox, sessions, tasks, writing) runs on the list views kit (`components/list-view`: saved views, filter, group, sort, Cards/List/Table, autosave); never a bespoke filter bar. Standard: `docs/process/list-views-standard.md`.
 - **Back affordance (#450):** every drill-in surface (Studio inner screens, detail panes, line/task
   detail) returns via the ONE shared `<BackButton>`: an arrow **plus the named destination**
   ("← Studios", never a bare arrow), pinned to the **fixed left** of the header so it never scrolls
@@ -137,11 +213,18 @@ separating the groups (Ant 2026-10-12).
   returns cleanly.
 
 ### 0.7 Motion
-Restrained and quick (≤150ms ease): fades and small slides for state changes; the attention accent may
-use a single subtle pulse when a *new* needs-you item arrives, then rest. No ambient/looping motion in
-the workspace. (Marketing/public surfaces are out of scope here, see `feedback_motion_context_scope`.)
+Restrained and quick: fades and small slides for state changes; the attention accent may use a single
+subtle pulse when a *new* needs-you item arrives, then rest. No ambient/looping motion in the workspace.
+(Marketing/public surfaces are out of scope here, see `feedback_motion_context_scope`.)
 
-**Reduced-motion contract ("calm workspace, lively moments", Ant, 2026-07-15).** Ant runs OS Reduce
+**Timing (hybrid, the owner 2026-10-21).** Small controls (press, hover, tooltip, dropdown) take 150ms or
+less; dialogs, drawers and sheets take 250ms or less. Enter and exit use the strong ease-out
+`cubic-bezier(0.23, 1, 0.32, 1)`; on-screen moves use `cubic-bezier(0.77, 0, 0.175, 1)`. Never
+`ease-in` on UI, never `scale(0)` (start at 0.95 with opacity 0). Pressables scale to 0.97 on
+`:active` (brightness instead under Reduce Motion). Animate only `transform` and `opacity`; name the
+properties, never `transition-all`. Build and review with the `motion` skill.
+
+**Reduced-motion contract ("calm workspace, lively moments", the owner, 2026-07-15).** the owner runs OS Reduce
 Motion **ON**, so this contract is his lived default, not an edge case. Under
 `prefers-reduced-motion: reduce`: **ambient workspace chrome stills** (skeleton shimmer, scanline,
 card-entrance stagger, loader breathe; Tailwind `animate-spin` becomes a calm opacity pulse, see the
@@ -150,13 +233,21 @@ globals.css reduce block), while **intentional one-shot moments still play**: th
 block; new "moments" must stay brief, bounded, and one-shot to qualify. Verify motion work under
 `reducedMotion: 'reduce'` emulation before reporting done (qa-ui gate #4).
 
+**Murmuration presence (the owner, 2026-11-10, task 14455).** The flock (`components/ui/Murmuration.tsx`,
+cloud look, brand gradient) is how Metis shows it is present and whose turn it is: voice conversation
+strip, Review Session, the MetisTerm idle screen. It is the one deliberate exception to both rules
+above: it loops, and it plays at full motion under Reduce Motion, by the owner's explicit choice. The
+exception is narrow: the flock appears only while Metis is listening, thinking, speaking or resting
+in a live session, never as decoration on a static surface, and it pauses when the tab is hidden.
+States are `idle | listening | thinking | speaking`; individuality stays at Natural (1.0) in-app.
+
 ### 0.8 Mobile (full parity)
-Bottom tab bar (the IA-v2 rooms, Pulse/Health/Money/Home/Personal/Command) with the context toggle + Settings under a "You"/overflow;
+Bottom tab bar (the IA-v2 rooms, Today/Assistant/Health/Money/Home/Learn/Personal/Command/Terminal) with the context toggle + Settings under a "You"/overflow;
 thumb-sized targets (≥44px); the Action Queue stacks vertically; **full live terminals** on mobile
 (xterm.js + a keyboard toolbar: Tab/Ctrl-C/Esc/arrows). The phone is a first-class surface, not a
 read-only companion.
 
-### 0.8b Interaction is assumed (Ant 2026-07-17, #810, ALL systems, not just the CC)
+### 0.8b Interaction is assumed (the owner 2026-07-17, #810, ALL systems, not just the CC)
 Interactivity must be **intuitive and assumed, never labeled and clunky**: a tap, pinch, or swipe
 should do to a component exactly what a user would expect it to do, without an instruction label,
 a dedicated button, or a mode. Concretely:
@@ -171,20 +262,20 @@ a dedicated button, or a mode. Concretely:
 Scope: every surface we build, across all systems: dashboard, CC, public sites. When adding a new
 component ask "what would a user expect a tap/swipe/pinch to do here?" and wire exactly that.
 
-### 0.8b-i Swipe-to-reveal actions + symbol-first, minimal-text UI (Ant 2026-07-31, #1596, ALL systems)
+### 0.8b-i Swipe-to-reveal actions + symbol-first, minimal-text UI (the owner 2026-07-31, #1596, ALL systems)
 Two standards that make the UI maximally intuitive with as little text as possible:
 
 **Swipe-to-reveal row actions.** An actionable list row (a workout, exercise, set, task, message,
 any editable/removable row) exposes its actions by **swipe-left**, not a permanent button cluster.
 - Use the `SwipeableRow` primitive (`components/ui/SwipeableRow.tsx`): swipe-left (or mouse-drag)
   **slides the row content left in place** so a typed action strip rides into the freed space **on the
-  same line** (the native iOS feel, Ant 2026-08-07, not a menu dropped on a new line below; the row
+  same line** (the native iOS feel, the owner 2026-08-07, not a menu dropped on a new line below; the row
   never grows taller); swipe-right dismisses it. Actions are `{key,label,icon,onSelect,destructive?}`.
 - **Discoverable/accessible twin (a11y floor, non-negotiable):** a persistent `⋯` trigger toggles the
   same tray, so the actions are reachable by tap, mouse, keyboard, and assistive tech: the gesture is
   an accelerator, never the only path (same rule as §0.8b's chart gestures).
 - **Destructive actions confirm inline** (two-tap) so a mis-swipe never deletes.
-- Honor reduced motion (Ant runs Reduce Motion ON): the slide is an **instant transform swap**, not an
+- Honor reduced motion (the owner runs Reduce Motion ON): the slide is an **instant transform swap**, not an
   animated glide, under `motion-reduce:`: never a JS media query.
 
 **Symbol-first, minimal text.** Prefer an icon to a word wherever the meaning is unambiguous; show a
@@ -196,7 +287,7 @@ text label only when the icon alone would be ambiguous (or alongside the icon fo
 Goal: the least text that stays fully intuitive and fully accessible. Roll across all list surfaces;
 fitness rows (workout/exercise/set) are the first adopter.
 
-### 0.8c Detail pages are dashboards: progressive disclosure down the scroll (Ant 2026-07-17, #810 r9)
+### 0.8c Detail pages are dashboards: progressive disclosure down the scroll (the owner 2026-07-17, #810 r9)
 A drill-down page (and each category/lens it offers) reads like a small dashboard as you scroll:
 **summary at the top, trends in the middle, details below.**
 - **Summary**: a KPI strip scoped to the visible window (averages/totals/extremes over the selected
@@ -207,7 +298,7 @@ A drill-down page (and each category/lens it offers) reads like a small dashboar
 When a page has trend categories (§ r8 control-bar explorer), every category follows the same
 anatomy, switching category swaps summary, charts, and details together.
 
-### 0.8d Loading is never a blank: show a shape-matched skeleton (Ant 2026-07-19, #810 r12)
+### 0.8d Loading is never a blank: show a shape-matched skeleton (the owner 2026-07-19, #810 r12)
 If a surface is fetching content, it shows a **loading indicator, never a blank or half-broken
 surface** ("if a page is loading we need an indicator, not just missing"). Prefer a **skeleton that
 matches the shape of what's coming** over a bare "loading…" or a lone spinner: a chart section loads a
@@ -215,13 +306,13 @@ chart silhouette, a KPI strip loads KPI tiles, a list loads rows, so the layout 
 the wait reads as intentional. Reusable primitives live in `components/ui/Skeleton.tsx`
 (`Skeleton` · `KpiSkeleton` · `ChartSkeleton` · `RowsSkeleton` · `DetailChartSkeleton`); the branded
 `MetisLoader` (breathing compass) is the spinner for **actions** (sync/save), not content loads.
-- **Reduced-motion (§0.7, Ant runs it ON):** the shimmer is `motion-reduce:animate-none`, settling to a
+- **Reduced-motion (§0.7, the owner runs it ON):** the shimmer is `motion-reduce:animate-none`, settling to a
   calm static placeholder, still clearly "content here", never a pulsing distraction.
 - **A11y:** every skeleton carries `role="status"` + an `aria-label` so the wait is announced.
 - Gate on **`loading && !data`** (not bare `loading`) so a refetch over existing data doesn't flash a
   skeleton: the current view stays until the new data replaces it.
 
-### 0.8e Information-design principles (Ant 2026-08-06, entry-card review, ALL surfaces)
+### 0.8e Information-design principles (the owner 2026-08-06, entry-card review, ALL surfaces)
 Distilled from the nutrition entry-card review; these are **general metis rules**, not card-specific.
 
 - **Original identity, never a clone.** Don't copy a competitor product's layout *or* palette ("make it
@@ -240,12 +331,41 @@ Distilled from the nutrition entry-card review; these are **general metis rules*
   the primary controls prominent. Pairs with §0.8b-i (symbol-first, minimal-text).
 - **Primary action reachable without scrolling.** The main action (Save/Confirm) must be reachable
   without scrolling: a **top-header action on short screens**, or a **sticky footer / floating action on
-  screens meant to scroll**. Assess per page; **ask when ambiguous** (Ant 2026-08-06).
+  screens meant to scroll**. Assess per page; **ask when ambiguous** (the owner 2026-08-06).
 - **Smart defaults from context.** Pre-fill fields from context (meal from time-of-day, date = today) so
   the common case needs zero input; always editable.
 - **Target/budget displays lead with what's *left*.** Show remaining first (per-item colored), with
   consumed/target secondary, when logging against a goal, "how much room is left" is the question.
 - **Verified badge = green-circle check**, shown *only* when the data is genuinely verified-accurate.
+
+### 0.8f Preview pane: the content is the screen (the owner 2026-10-29, ALL preview surfaces)
+Applies to anything opened in the MetisTerm preview pane (`scripts/metis-preview`, a `?previewSlug=`
+deep link, a Studio artifact) and to Studio › Previews' focused view on any device. Origin: a 2026-10-29
+pane capture where stacked layers (Command tabs, Studio sub-tabs, Canvas/Metis switch, a two-line title
+row, the review layer's bar, app nav, MetisTerm's thumbnail strip, plus Notion's floating recorder) left
+the artifact **about 45% of the pane height**. After the fix (task 12760) the same artifact gets 96%.
+
+- **Content gets at least 85% of the pane.** Measure at the pane's real size: the MetisTerm side pane
+  is about 525 CSS px wide (it renders the phone layout), and a 390px phone. Everything that isn't the
+  previewed page shares the other 15%.
+- **A focused preview fills the window.** Opening one preview (deep link or expand) covers the Command
+  tabs, Studio sub-tabs, Canvas/Metis switch and bottom nav. One header button steps back into the Studio
+  frame when the Metis panel is wanted; back returns to the previews list.
+- **One header row that never clips.** Back, title (truncated), version, Comments, Metis, and a More
+  menu for reload and open-in-browser. Measure it: nothing past the right edge at 390px.
+- **Comments are off until asked for.** The review layer (bar, pins, drawers) and the fallback
+  annotator stay hidden behind the header's Comments toggle. When on, the bar pushes the page down
+  rather than covering it. Opened outside Metis (its own browser tab), the review layer shows as usual.
+- **Thumbnail strip is opt-in.** Other previews are reached from the header, not a strip that always
+  takes the bottom of the pane (MetisTerm's held-back screenshot strip, DR-0008, is the open case).
+- **No sideways clipping.** The previewed page renders at the pane's width or scales to fit.
+- **One overlay at a time.** At most one sheet, menu or panel open over the preview. Layering: the
+  full-window preview sits at z-45, over the app and its floating annotate button, under popovers (z-50).
+- **Outside our reach:** other apps' floating windows (Notion's meeting recorder) sit over every app.
+  They aren't fixed in code; move or close them when reviewing.
+- **Check:** capture at 525px and 390px; iframe height over viewport height ≥ 0.85; header
+  `scrollWidth <= clientWidth`; no element over the page's content box. A preview that fails isn't
+  ready to show the owner.
 
 ### 0.9 Design lint (impeccable): advisory (#462)
 We run [pbakaus/impeccable](https://github.com/pbakaus/impeccable)'s deterministic detector as an
@@ -465,6 +585,7 @@ Base unit: `4px`. Everything is a multiple of 4.
 | Between rows within a card | `7–8px` margin-bottom |
 | Between section header and content | `12–14px` |
 | Compact data rows | `3–6px` vertical padding |
+| Text inside its own fill or border (chip, button, callout) | section 0.4b: Small 8/4, Regular 12/8 or Box 12; no other value |
 
 **More space = more important.** The focus/primary panel gets more padding. Tight spacing signals "this is just data."
 
@@ -558,7 +679,7 @@ border: 1px solid rgba(148, 163, 184, 0.15);
 background: rgba(0, 0, 0, 0.30);
 color: text-slate-300;
 border-radius: 8px;
-padding: 4px 8px;
+padding: 8px 12px; /* 0.4b: never tighter on a button */
 ```
 
 ### Status indicators
@@ -572,8 +693,8 @@ kbd {
   border: 1px solid rgba(148, 163, 184, 0.20);
   background: rgba(0, 0, 0, 0.40);
   border-radius: 4px;
-  padding: 1px 4px;
-  font-size: 9px;
+  padding: 4px 8px; /* 0.4b */
+  font-size: 11px; /* 0.3: nothing below 11px */
   font-weight: 600;
   color: text-slate-300;
 }

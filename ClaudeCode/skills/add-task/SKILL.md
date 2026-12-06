@@ -4,6 +4,8 @@ slug: add-task
 version: 1.0.0
 description: "Create a new governed task in tasks.json and project it to the board."
 argument-hint: "[task description]"
+triggers: ["add a task", "create a task", "mint a task", "track this as a task", "log this as a task"]
+phase: 3
 ---
 
 Tasks are **born governed** (#098): `docs/process/state/tasks.json` is the single source of truth. `task-queue.md` is a rendered projection — never hand-edit its governed section. Every task carries three mandatory documentation fields: **what**, **why**, and **how**.
