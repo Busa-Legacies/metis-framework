@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Create a new person's Metis workspace in one command.
+#
+#   init/metis-init --profile solo --answers answers.json [--dest DIR] [--remote URL]
+#
+# Renders the profile, vendors this framework at metis-core/, creates the private
+# GitHub repo <owner>/<repo> (unless --remote points at an existing remote), and pushes.
+# It never invites anyone: it prints the invite command for the admin to run.
+set -euo pipefail
+here="$(cd "$(dirname "$0")/.." && pwd)"
+profile="" answers="" dest="" remote=""
+framework="${METIS_FRAMEWORK_URL:-https://github.com/Busa-Legacies/metis-framework.git}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --profile) profile="$2"; shift 2 ;;
+    --answers) answers="$2"; shift 2 ;;
+    --dest) dest="$2"; shift 2 ;;
+    --remote) remote="$2"; shift 2 ;;
+    --framework) framework="$2"; shift 2 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+[[ -n "$profile" && -n "$answers" ]] || { echo "usage: metis-init --profile P --answers FILE [--dest DIR] [--remote URL]" >&2; exit 2; }
+field() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$answers" "$1"; }
+owner="$(field owner)"; repo="$(field repo)"; admin="$(field admin)"
+dest="${dest:-$PWD/$repo}"
+[[ ! -e "$dest" ]] || { echo "$dest already exists: pick another --dest" >&2; exit 1; }
+
+echo "1/4 render profile '$profile' into $dest"
+python3 "$here/init/render-profile.py" --profile "$profile" --answers "$answers" --out "$dest"
+cp "$answers" "$dest/setup/answers.json"
+
+echo "2/4 first commit and vendor the framework at metis-core/"
+git -C "$dest" init -q -b main
+git -C "$dest" add -A
+git -C "$dest" commit -q -m "workspace from the $profile profile"
+git -C "$dest" subtree add -q --prefix metis-core "$framework" main --squash -m "metis-core: vendor the framework"
+(cd "$dest" && git add -A && bash scripts/privacy-check.sh)
+
+echo "3/4 remote"
+if [[ -z "$remote" ]]; then
+  gh repo create "$owner/$repo" --private --description "$(field full_name)'s private workspace" >/dev/null
+  remote="https://github.com/$owner/$repo.git"
+fi
+git -C "$dest" remote add origin "$remote"
+git -C "$dest" push -q -u origin main
+
+echo "4/4 done. Workspace pushed to $remote"
+echo
+echo "When you have the person's GitHub username, invite them ($admin runs this):"
+echo "  gh api -X PUT repos/$owner/$repo/collaborators/<their-username> -f permission=admin"
+echo "Then send them setup/bootstrap.sh and SETUP.md."

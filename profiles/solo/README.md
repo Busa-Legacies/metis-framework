@@ -17,8 +17,12 @@ One person, one Mac, working with an AI assistant (Codex today; Claude optional)
 | `learning` | A first-week guided path |
 | `confidential-org` | A permission-gated folder for an employer's confidential work, with a local-only area that never gets committed |
 
-## Render a workspace
+## Create a workspace
 ```bash
-python3 init/render-profile.py --profile solo --answers answers.json --out ~/new-workspace
+init/metis-init --profile solo --answers answers.json
 ```
-`answers.example.json` shows every field. Unknown tokens are an error. Then: create the private repo, `git subtree add --prefix metis-core <framework> main --squash`, push, invite the person, and send them `setup/bootstrap.sh` and `SETUP.md`.
+`answers.example.json` shows every field. This renders the profile, vendors the framework at `metis-core/`, creates the private repo `<owner>/<repo>` and pushes. It does not invite anyone: it prints the invite command to run once you have the person's GitHub username. Then send them `setup/bootstrap.sh` and `SETUP.md`.
+
+Render only (no git, no GitHub): `python3 init/render-profile.py --profile solo --answers answers.json --out DIR`.
+
+Before a release: `init/smoke-codex.sh <workspace>` checks that a fresh workspace answers "good morning" from its own playbook.

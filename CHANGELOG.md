@@ -10,6 +10,8 @@ names, script CLIs) may still shift between minor versions.
 - `profiles/solo/`: a ready-made starting point for one person on one Mac (one cross-assistant `AGENTS.md`, plain-English playbooks, skills for both assistants, markdown task list, idempotent Mac installer, privacy check). Optional packs: real-estate, personal-admin, learning, confidential-org.
 - `init/render-profile.py`: renders a profile plus intake answers into a new workspace; unknown tokens fail loudly.
 - `init/test-render.py` and a CI step: every profile renders cleanly from its example answers and passes its own privacy check.
+- `init/metis-init`: one command renders a profile, vendors the framework at `metis-core/`, creates the private repo and pushes. It never invites anyone; it prints the invite command for the admin.
+- `init/test-init.sh` (CI): end-to-end init against a throwaway local remote. `init/smoke-codex.sh`: release gate, a new workspace answers "good morning" from its own playbook in a clean Codex home.
 
 ## [0.2.0]: 2026-10-13
 
