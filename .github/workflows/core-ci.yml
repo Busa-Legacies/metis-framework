@@ -30,6 +30,8 @@ jobs:
           python scripts/test-infra-config.py
       - name: Profile render test
         run: python init/test-render.py
+      - name: Workspace init test (local remote, no GitHub calls)
+        run: bash init/test-init.sh
       - name: Parameterization guard (no personal values in core)
         run: |
           set -e
