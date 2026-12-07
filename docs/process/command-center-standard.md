@@ -1,3 +1,11 @@
+---
+title: 'Control Center: Schema & Edge Standard'
+type: process
+tags: [process, metis-command, protocol]
+related: []
+code:
+- projects/writing/voice-profile.md
+---
 # Control Center: Schema & Edge Standard
 
 The standard for the Notion **Control Center** DB: the owner's single pane of glass across all
@@ -79,7 +87,7 @@ Domains are adjustable as needs evolve: closed, but not frozen.
 
 `Not Started · Planning · Waiting · Paused · In Progress · Canceled · Done · Archived`
 grouped **To-do / In Progress / Complete**. Writing-loop states collapse into these:
-"Ready for Ant" → In Progress; "fold it" → a checkbox/flag, **not** a status (§6).
+"Ready for the owner" → In Progress; "fold it" → a checkbox/flag, **not** a status (§6).
 
 ---
 

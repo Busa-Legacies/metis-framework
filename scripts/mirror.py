@@ -55,7 +55,7 @@ USER = (
 def machine_label() -> str:
     """Human label for THIS machine from the declared topology (#509):
     infra_config.detect_machine() -> machines[].label (e.g. <<MACHINE_1_ID>> -> "<<MACHINE_1_ID>>").
-    Persona ternaries ("<<MACHINE_1_ID>>" if USER == "Ant" ...) are banned in published
+    Persona ternaries ("<<MACHINE_1_ID>>" if USER == "the owner" ...) are banned in published
     framework files; the unix user is only the last-resort fallback when the
     topology is unreadable."""
     try:
@@ -136,6 +136,9 @@ def _drift_direction(canonical_val, live_val) -> str:
     return "CANONICAL_AHEAD"
 
 
+ADDITIVE_KEYS = {"env"}
+
+
 def check_settings(m) -> list:
     out = []
     for spec in m.get("merge", []):
@@ -145,6 +148,12 @@ def check_settings(m) -> list:
         live = json.loads(live_p.read_text()) if live_p.exists() else {}
         for k, v in shared.items():
             if k.startswith("_"):
+                continue
+            # `env` is additive: canonical keys must match, a host may carry extra local flags
+            # (<<MACHINE_1_ID>>'s CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS). Without this, the first canonical
+            # env key made every host with a local flag page daily as LOCAL_AHEAD (2026-11-09).
+            if k in ADDITIVE_KEYS and isinstance(v, dict) and isinstance(live.get(k), dict) \
+                    and all(live[k].get(ek) == ev for ek, ev in v.items()):
                 continue
             if live.get(k) != v:
                 if k not in live:
@@ -393,6 +402,11 @@ def apply_settings(m, safe_only=False) -> list:
         for k, v in shared.items():
             if k.startswith("_"):
                 continue
+            # `env` is additive here too, matching check_settings: set canonical keys, keep a
+            # host's local flags. A whole-dict replace wiped <<MACHINE_1_ID>>'s CLAUDE_CODE_PLUGIN_DIRS and
+            # silently switched off the Claude Mods pilot (task 14385).
+            if k in ADDITIVE_KEYS and isinstance(v, dict) and isinstance(live.get(k), dict):
+                v = {**live[k], **v}
             if live.get(k) != v:
                 # safe_only heals a key present in live ONLY when it's a container (dict/list)
                 # whose live value is a strict subset of canonical — a real CANONICAL_AHEAD, e.g.

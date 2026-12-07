@@ -33,6 +33,10 @@ import pathlib
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_FILE = ROOT / "<<MACHINE_1_ID>>" / "memory" / "working-context.md"
 LINE_BUDGET = 35
+# A thread (or blocker) is board state, not a log: status + next step. Longer detail belongs in the
+# task's notes. The board loads into every session, so its cost is bytes, not lines
+# (2026-10-16: 53 lines but 23.8KB, single threads up to ~2KB). Enforced on write.
+THREAD_CHAR_CAP = 400
 # Session-digest dir: one <full-session-uuid>.md per session, mtime bumped each turn.
 # Env-overridable so tests can point it at a fixture without touching the real board.
 SESSION_DIGESTS = pathlib.Path(
@@ -302,6 +306,13 @@ def main():
     remove_ok = True
     for val in args.upsert:
         k, v = parse_kv(val)
+        if len(v) > THREAD_CHAR_CAP:
+            sys.stderr.write(
+                f"[error] thread [{k!r}] text is {len(v)} chars > {THREAD_CHAR_CAP} — not written. "
+                "Keep the board line to status + next step; move detail to the task's notes.\n"
+            )
+            remove_ok = False
+            continue
         if not doc.upsert_thread(k, v, sess, now, args.take_over):
             sys.stderr.write(
                 f"[error] thread [{k!r}] is owned by another session — not replaced "
@@ -315,15 +326,24 @@ def main():
                 f"[error] no thread keyed [{norm!r}] (raw: {k!r}) found — nothing removed\n"
             )
             remove_ok = False
-    for val in args.upsert_blocker:
-        k, v = parse_kv(val)
-        doc.upsert_blocker(k, v)
+    # Blocker removals run before updates, so `--remove-blocker K --upsert-blocker K::new`
+    # replaces K instead of silently dropping the new text (2026-11-12 slip).
     for k in args.remove_blocker:
         if not doc.remove_blocker(k.strip()):
             sys.stderr.write(
                 f"[error] no blocker keyed {k.strip()!r} found — nothing removed\n"
             )
             remove_ok = False
+    for val in args.upsert_blocker:
+        k, v = parse_kv(val)
+        if len(v) > THREAD_CHAR_CAP:
+            sys.stderr.write(
+                f"[error] blocker {k!r} text is {len(v)} chars > {THREAD_CHAR_CAP} — not written. "
+                "Keep the blocker to what blocks + who unblocks; move detail to the task's notes.\n"
+            )
+            remove_ok = False
+            continue
+        doc.upsert_blocker(k, v)
     if args.focus is not None:
         doc.focus = args.focus.strip()
     if args.next is not None:

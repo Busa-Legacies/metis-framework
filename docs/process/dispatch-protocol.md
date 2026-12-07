@@ -1,3 +1,12 @@
+---
+title: Dispatch Protocol
+type: process
+tags: [process, lanes, protocol]
+related:
+- docs/process/jay-lanes.md
+- docs/process/lane-entity-standard.md
+code: [ClaudeCode/CLAUDE.md, scripts/apply-lane-output.sh, scripts/check-off-target.py, scripts/lib/dispatch_policy.py, scripts/lib/mission_packet.py, scripts/lib/target_grounding.py]
+---
 # Dispatch Protocol
 
 > Status: **active** · Created 2026-06-06 · Derived from: agent workbench learnings
@@ -96,7 +105,7 @@ The default is conservative:
 - local Qwen (`qwen-shallow`) for bounded low-risk drafts, summaries, logs, and research
 - Codex standard (`5.4-standard`) for implementation or mutation-shaped work
 - Sonnet / mini Codex for review and quality checks, depending on role
-- deep Codex (`5.5-deep`) for security/auth/prod or critical money/live-runtime scopes
+- deep Codex (`5.4-deep`) for security/auth/prod or critical money/live-runtime scopes
 - escalation from local to mini Codex after repeated local failures (`--local-failures 2`)
 
 Callers can add policy hints without hardcoding a model:
@@ -124,14 +133,14 @@ Reference table:
 |---|---|---|
 | Research / doc reading / pattern search | `scout` | `qwen-shallow` for bounded/local-context drafts; escalate to `5.4m-shallow` or Sonnet when source-backed accuracy matters |
 | Code generation / config / boilerplate | `smith` | `qwen-shallow` only for proposal/draft output; Codex/Sonnet for actual repo edits |
-| Code review / QA / security audit | `warden` | `5.4m-shallow`; `5.5-deep` for critical review |
+| Code review / QA / security audit | `warden` | `5.4m-shallow`; `5.4-deep` for critical review |
 | Task decomposition | `steward` | `5.4m-shallow` |
 | Quality verdict (approve/iterate/reject) | `arbiter` | `5.4m-shallow` |
 | Session logs / daily log prose | `echo` | `qwen-shallow` (local, low stakes) |
-| Strategy / unclear / multi-step coordination | `main` | `5.4-standard`; `5.5-deep` for agentic |
+| Strategy / unclear / multi-step coordination | `main` | `5.4-standard`; `5.4-deep` for agentic |
 
 Scale up engines only when correctness justifies cost. A scout that reads docs doesn't
-need `5.5-deep`.
+need `5.4-deep`.
 
 Current local-lane rule: Ollama output can be used as a draft, recommendation, or
 review input. It cannot by itself close an implementation task. A task reaches

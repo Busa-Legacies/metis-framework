@@ -14,7 +14,7 @@ _mw_lib_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$_mw_lib_dir/discord-curl.sh" 2>/dev/null || true
 [ -f "$_mw_lib_dir/paths.env" ] && . "$_mw_lib_dir/paths.env"
 
-_mw_home="${HOME:-${USER_HOME:-/Users/${MAINTENANCE_USER:-Ant}}}"
+_mw_home="${HOME:-${USER_HOME:-/Users/${MAINTENANCE_USER:-the owner}}}"
 MAINTENANCE_MARKER="${MAINTENANCE_MARKER:-$_mw_home/.openclaw/state/jay-maintenance.json}"
 MW_DISCORD_CHANNEL="${MW_DISCORD_CHANNEL}"  # #status-log
 

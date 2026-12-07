@@ -97,12 +97,120 @@ def _pct_left(window: dict) -> "int | None":
 
 _METRICS_GLOB = "/tmp/claude-session-*.metrics"
 _METRICS_STALE_S = 900
+
+# ── Account axis (task 12480, audit D1 2026-10-15) ────────────────────────────
+# Sessions on other Claude accounts (CLAUDE_CONFIG_DIR=~/.claude-<label>, or a different
+# OAuth token) render into the same /tmp namespace. Max-used across all of them metered a
+# blend of accounts: one more-drained offload seat made the governor HOLD on personal, and its
+# ageing-out read as an "allowance increased" page. Each metrics file now carries ACCOUNT=,
+# and a reading uses only files stamped with the account being metered (default personal).
+PERSONAL_ACCOUNT = "personal"
+_HOME = os.path.expanduser("~")
+
+
+def metrics_file_account(path) -> "str | None":
+    """The ACCOUNT= stamp of one usage file, or None when unstamped or unreadable."""
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                if line.startswith("ACCOUNT="):
+                    return line.split("=", 1)[1].strip() or None
+    except OSError:
+        return None
+    return None
+
+
+def personal_metrics_files(pattern=None, account=PERSONAL_ACCOUNT) -> list:
+    """Usage files stamped with `account`. Every reader that turns these files into a personal
+    budget figure goes through this, so a second seat never moves it (extends task 12480's
+    rule beyond _metrics_budget). Unstamped files are skipped, matching _metrics_budget."""
+    import glob
+    return [p for p in glob.glob(pattern or _METRICS_GLOB)
+            if os.path.isfile(p) and metrics_file_account(p) == account]
+
+
+def account_label(env=None) -> str:
+    """Which fleet account a Claude process with this environment bills. Mirrors the
+    statusline's resolver. Never raises; 'unknown' when it cannot tell.
+
+    1. CLAUDE_CONFIG_DIR=~/.claude-<label> -> <label> (~/.claude -> personal).
+    2. CLAUDE_CODE_OAUTH_TOKEN equal to the token in ~/.claude-oauth.env -> personal, or in
+       ~/.claude-<label>-oauth.env -> <label>; any other token -> unknown.
+    3. Neither -> personal (the default config dir's own login)."""
+    env = os.environ if env is None else env
+    cfg = (env.get("CLAUDE_CONFIG_DIR") or "").rstrip("/")
+    if cfg:
+        base = os.path.basename(cfg)
+        if base == ".claude":
+            return PERSONAL_ACCOUNT
+        if base.startswith(".claude-") and len(base) > 8:
+            return base[8:]
+        return "unknown"
+    tok = (env.get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip()
+    if not tok:
+        return PERSONAL_ACCOUNT
+    import glob as _glob
+    files = [os.path.join(_HOME, ".claude-oauth.env")] + sorted(
+        _glob.glob(os.path.join(_HOME, ".claude-*-oauth.env")))
+    for path in files:
+        try:
+            with open(path) as fh:
+                if tok not in fh.read():
+                    continue
+        except OSError:
+            continue
+        name = os.path.basename(path)
+        return PERSONAL_ACCOUNT if name == ".claude-oauth.env" else name[len(".claude-"):-len("-oauth.env")]
+    return "unknown"
 # A file re-rendered by an idle restored session keeps a fresh mtime but a days-old block. Its
 # LAST_API_TS (the statusline's turn_start_time) gives it away; 3h leaves room for long live turns.
 _METRICS_TURN_STALE_S = int(os.environ.get("CLAUDE_BUDGET_TURN_STALE_S", 3 * 3600))
 
 
-def _metrics_budget(now: "float | None" = None) -> dict:
+# ── Provenance + integrity (task 12475, audit D3/D4/SEC5 2026-10-15) ───────────────────────
+# Each window carries its own numeric age (age_5h_s / age_7d_s: seconds since the server
+# reported it) and source (src_5h / src_7d). Gates read those numbers; the "+"-joined `source`
+# string is for people only. A reset epoch further out than one full window (+ slack) is not a
+# real reading, and a /tmp metrics file owned by another uid is not ours to trust.
+_WINDOW_S = {"5h": 5 * 3600, "7d": 7 * 86400}
+_RESET_SLACK_S = 900
+
+
+def _reset_plausible(reset, window: str, now: float) -> bool:
+    """False when the reset epoch is more than one window (+ slack) in the future."""
+    try:
+        return float(reset) <= now + _WINDOW_S[window] + _RESET_SLACK_S
+    except (TypeError, ValueError):
+        return False
+
+
+def atomic_write_text(path: str, text: str) -> None:
+    """Write via a unique temp file in the same directory, fsync, then rename. A reader never
+    sees a torn file and two concurrent writers never share one temp path. Raises OSError."""
+    import tempfile
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_json(path: str, obj) -> None:
+    atomic_write_text(path, json.dumps(obj))
+
+
+def _metrics_budget(now: "float | None" = None, account: str = PERSONAL_ACCOUNT,
+                    reset_7d_of: "float | None" = None) -> dict:
     """Server-side budget from the statusline's per-session metrics files.
 
     The statusline is the single producer of the REAL `rate_limits.*.used_percentage`
@@ -113,10 +221,15 @@ def _metrics_budget(now: "float | None" = None) -> dict:
     file works; we take the freshest. Each window's RATE_*_RESETS must be non-empty
     as a PER-WINDOW validity check: the statusline's jq uses `// 0`, so an absent
     rate_limits block writes pct=0 with an empty resets field — serving that as
-    "100% left" is exactly the fabricated-value failure this guards against."""
+    "100% left" is exactly the fabricated-value failure this guards against.
+
+    reset_7d_of: keep only files whose weekly reset is this epoch (+-10 min). A label can be
+    shared by two real accounts (on <<MACHINE_1_ID>>, `personal` stamps both the keychain login and the
+    base token file), and each account's weekly reset is its own, so the reset picks out one
+    account's files (seat meters, 2026-11-09)."""
     import glob as _glob
     out = {"5h": None, "7d": None, "reset_5h": None, "reset_7d": None,
-           "source": "statusline-metrics"}
+           "source": "statusline-metrics", "account": account}
     ts_now = time.time() if now is None else now
     # MAX-USED across every fresh file, per window, keyed by reset epoch (2026-10-01). mtime is
     # the statusline RENDER time, not when the server reported rate_limits: idle restored
@@ -124,19 +237,33 @@ def _metrics_budget(now: "float | None" = None) -> dict:
     # between sessions (7d-left 29..96 in one second) and over-reported headroom to every gate.
     # Within one reset epoch usage only rises, so the highest used% under the latest FUTURE reset
     # is the truest reading; past resets are a previous window and are rejected.
-    best = {"5H": None, "7D": None}   # window -> (reset_epoch, used_pct, reset_raw)
+    best = {"5H": None, "7D": None}   # window -> (reset_epoch, used_pct, reset_raw, observed_ts)
+    uid = os.getuid()
     for path in _glob.glob(_METRICS_GLOB):
         try:
-            if ts_now - os.path.getmtime(path) > _METRICS_STALE_S:
+            st = os.stat(path)
+            if st.st_uid != uid:
+                continue      # /tmp is shared; another user's file is not a reading (12475)
+            if ts_now - st.st_mtime > _METRICS_STALE_S:
                 continue
             kv = dict(line.strip().split("=", 1) for line in open(path) if "=" in line)
         except (OSError, ValueError):
             continue
+        if kv.get("ACCOUNT") != account:
+            continue      # another account's seat, or an unstamped file (task 12480)
+        if reset_7d_of is not None:
+            try:
+                if abs(float(kv.get("RATE_7D_RESETS") or 0) - float(reset_7d_of)) > 600:
+                    continue      # same label, another account's week
+            except (TypeError, ValueError):
+                continue
         try:
-            if ts_now - float(kv.get("LAST_API_TS") or ts_now) > _METRICS_TURN_STALE_S:
-                continue      # frozen block re-rendered by an idle session (2026-10-08, #8205)
+            observed = float(kv.get("LAST_API_TS") or st.st_mtime)
         except ValueError:
-            pass
+            observed = st.st_mtime
+        observed = min(observed, ts_now)
+        if ts_now - observed > _METRICS_TURN_STALE_S:
+            continue      # frozen block re-rendered by an idle session (2026-10-08, #8205)
         for w in ("5H", "7D"):
             raw = kv.get(f"RATE_{w}_RESETS")
             if not raw:
@@ -147,15 +274,21 @@ def _metrics_budget(now: "float | None" = None) -> dict:
                 continue
             if rep <= ts_now:
                 continue      # a previous window's frozen value
+            if not _reset_plausible(rep, w.lower(), ts_now):
+                continue      # further out than one whole window: not a real reset
             cur = best[w]
-            if cur is None or rep > cur[0] or (rep == cur[0] and used > cur[1]):
-                best[w] = (rep, used, raw)
-    if best["5H"] is not None:
-        out["5h"] = max(0, min(100, 100 - best["5H"][1]))
-        out["reset_5h"] = best["5H"][2]
-        if best["7D"] is not None:
-            out["7d"] = max(0, min(100, 100 - best["7D"][1]))
-            out["reset_7d"] = best["7D"][2]
+            if (cur is None or rep > cur[0] or (rep == cur[0] and used > cur[1])
+                    or (rep == cur[0] and used == cur[1] and observed > cur[3])):
+                best[w] = (rep, used, raw, observed)
+    # Each window stands alone (task 7755 D2): a valid 7d reading is kept when no file carries
+    # a valid 5h one, instead of being dropped with it.
+    for w, key in (("5H", "5h"), ("7D", "7d")):
+        if best[w] is not None:
+            out[key] = max(0, min(100, 100 - best[w][1]))
+            out[f"reset_{key}"] = best[w][2]
+            out[f"observed_ts_{key}"] = best[w][3]
+            out[f"age_{key}_s"] = int(ts_now - best[w][3])
+    if out["5h"] is not None or out["7d"] is not None:
         return out
     out["source"] = "statusline-metrics-unavailable"
     return out
@@ -189,37 +322,49 @@ def parse_rate_limit_event(stream_lines) -> "dict | None":
     return found
 
 
-def refresh_headless_probe(timeout_s: int = 90) -> "dict | None":
+def refresh_headless_probe(timeout_s: int = 90, env: "dict | None" = None,
+                           out_file: str = HEADLESS_PROBE_FILE,
+                           account: "str | None" = None) -> "dict | None":
     """Refresh the account's server-reported usage WITHOUT an interactive session (2026-10-05).
     The statusline only writes metrics while a session is open, so the end-of-window drain and the
-    post-reset report went blind when Ant was offline. A minimal headless Haiku call (no settings
+    post-reset report went blind when the owner was offline. A minimal headless Haiku call (no settings
     hooks: --setting-sources local; no MCP) emits a rate_limit_event with exact 5h + 7d utilization;
     it is written in the statusline's metrics format so every existing reader (max-used
-    _metrics_budget) picks it up unchanged. Fail-open: any failure returns None, writes nothing."""
+    _metrics_budget) picks it up unchanged. Fail-open: any failure returns None, writes nothing.
+
+    env/out_file/account (2026-11-09, #14375): probe ONE account with its own credentials into
+    its own file. With no env, the probe drops an inherited CLAUDE_CODE_OAUTH_TOKEN and reads the
+    keychain login, which is what the "personal" label means (fleet-accounts.json): interactive
+    shells export the base token, so a probe refreshed from one used to read a different account
+    and stamp it "personal", mixing two accounts in one pool."""
     import subprocess
     import tempfile
-    claude = os.environ.get("CLAUDE_BIN") or os.path.expanduser("~/.local/bin/claude")
+    if env is None:
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_OAUTH_TOKEN"}
+    claude = env.get("CLAUDE_BIN") or os.path.expanduser("~/.local/bin/claude")
     try:
         with tempfile.TemporaryDirectory() as cwd:
             p = subprocess.run(
                 [claude, "-p", "ok", "--setting-sources", "local", "--strict-mcp-config",
                  "--model", HEADLESS_PROBE_MODEL, "--output-format", "stream-json", "--verbose",
                  "--max-turns", "1"],
-                cwd=cwd, capture_output=True, text=True, timeout=timeout_s)
+                cwd=cwd, capture_output=True, text=True, timeout=timeout_s, env=env)
         win = parse_rate_limit_event((p.stdout or "").splitlines())
     except Exception:
         return None
-    if not win or "5h" not in win:
+    # Either window is a reading. 2026-11-12 (#14375): the Example account's event can carry
+    # seven_day alone; requiring five_hour dropped every probe for 46h and blinded the drain and
+    # the seat meters. An absent window is left out of the file, never written as 0.
+    if not win:
         return None
-    lines = [f"RATE_5H_PCT={win['5h'][0]}", f"RATE_5H_RESETS={win['5h'][1]}"]
-    if "7d" in win:
-        lines += [f"RATE_7D_PCT={win['7d'][0]}", f"RATE_7D_RESETS={win['7d'][1]}"]
+    lines = []
+    for w in ("5h", "7d"):
+        if w in win:
+            lines += [f"RATE_{w.upper()}_PCT={win[w][0]}", f"RATE_{w.upper()}_RESETS={win[w][1]}"]
     lines.append(f"LAST_API_TS={int(time.time())}")
+    lines.append(f"ACCOUNT={account or account_label(env)}")  # whatever its env logs in as
     try:
-        tmp = HEADLESS_PROBE_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            f.write("\n".join(lines) + "\n")
-        os.replace(tmp, HEADLESS_PROBE_FILE)
+        atomic_write_text(out_file, "\n".join(lines) + "\n")
     except OSError:
         return None
     return win
@@ -306,8 +451,24 @@ def _ledger_update(met: dict, now: "float | None" = None) -> None:
             "used_7d": None if met.get("7d") is None else 100 - int(met["7d"]),
             "reset_5h": met.get("reset_5h"),
             "reset_7d": met.get("reset_7d"),
+            "ts_5h": met.get("observed_ts_5h") or ts_now,
+            "ts_7d": met.get("observed_ts_7d") or ts_now,
+            "account": met.get("account") or PERSONAL_ACCOUNT,
         }
+        if cur["account"] != PERSONAL_ACCOUNT:
+            return    # the ledger is the personal seat's last-known-good (task 12480)
         prev = _ledger_read()
+        if prev.get("account", PERSONAL_ACCOUNT) != PERSONAL_ACCOUNT:
+            prev = {}  # never compare against (or keep) another account's entry
+        # Per-window merge (task 12475 D2): a reading that lacks one window keeps the ledger's
+        # still-valid value for it, with that window's own observation time, instead of
+        # blanking it.
+        for w in ("5h", "7d"):
+            if cur[f"used_{w}"] is None and isinstance(prev.get(f"used_{w}"), int) \
+                    and not _reset_passed(prev.get(f"reset_{w}"), ts_now):
+                cur[f"used_{w}"] = prev[f"used_{w}"]
+                cur[f"reset_{w}"] = prev.get(f"reset_{w}")
+                cur[f"ts_{w}"] = prev.get(f"ts_{w}") or prev.get("ts")
         last_alert = float(prev.get("last_shift_alert_ts") or 0)
         cur["last_shift_alert_ts"] = last_alert
         if prev.get("ts"):
@@ -323,11 +484,8 @@ def _ledger_update(met: dict, now: "float | None" = None) -> None:
             if (isinstance(pu, int) and isinstance(cu, int) and 0 < pu - cu < _SHIFT_DROP_PTS
                     and str(prev.get(f"reset_{w}")) == str(cur[f"reset_{w}"])):
                 cur[f"used_{w}"] = pu
-        os.makedirs(os.path.dirname(_LEDGER_PATH), exist_ok=True)
-        tmp = _LEDGER_PATH + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(cur, f)
-        os.replace(tmp, _LEDGER_PATH)
+                cur[f"ts_{w}"] = prev.get(f"ts_{w}") or prev.get("ts")  # the higher value's own time
+        atomic_write_json(_LEDGER_PATH, cur)
     except Exception:
         pass
 
@@ -341,17 +499,28 @@ def _ledger_budget(now: "float | None" = None) -> dict:
     if not ts:
         out["source"] = "budget-ledger-missing"
         return out
-    age = (time.time() if now is None else now) - ts
-    if age > _LEDGER_MAX_AGE_S:
-        out["source"] = "budget-ledger-stale"
+    if led.get("account", PERSONAL_ACCOUNT) != PERSONAL_ACCOUNT:
+        out["source"] = "budget-ledger-foreign-account"
         return out
-    out["age_s"] = int(age)
     ts_now = time.time() if now is None else now
+    ages = []
     for win, key in (("used_5h", "5h"), ("used_7d", "7d")):
         v = led.get(win)
-        if isinstance(v, int) and not _reset_passed(led.get(f"reset_{key}"), ts_now):
+        reset = led.get(f"reset_{key}")
+        try:
+            age = ts_now - float(led.get(f"ts_{key}") or ts)
+        except (TypeError, ValueError):
+            continue
+        if (isinstance(v, int) and age <= _LEDGER_MAX_AGE_S and not _reset_passed(reset, ts_now)
+                and _reset_plausible(reset, key, ts_now)):
             out[key] = max(0, min(100, 100 - v))
-            out[f"reset_{key}"] = led.get(f"reset_{key}")
+            out[f"reset_{key}"] = reset
+            out[f"age_{key}_s"] = int(max(0, age))
+            ages.append(out[f"age_{key}_s"])
+    if not ages:
+        out["source"] = "budget-ledger-stale"
+        return out
+    out["age_s"] = max(ages)
     return out
 
 
@@ -382,10 +551,12 @@ def _snapshot_budget(now: "float | None" = None) -> dict:
             return out
         claude = snap.get("data", {}).get("claude", {})
         fh, sd = claude.get("five_hour", {}), claude.get("seven_day", {})
-        out["5h"] = _pct_left(fh)
-        out["7d"] = _pct_left(sd)
         out["reset_5h"] = str(fh.get("resets_at")) if isinstance(fh, dict) and fh.get("resets_at") else None
         out["reset_7d"] = str(sd.get("resets_at")) if isinstance(sd, dict) and sd.get("resets_at") else None
+        # #14795: a window with no resets_at is not a usable reading (no window to pace against,
+        # and a sign the snapshot is a stub); drop it like a stale one.
+        out["5h"] = _pct_left(fh) if out["reset_5h"] else None
+        out["7d"] = _pct_left(sd) if out["reset_7d"] else None
         if out["5h"] is None and out["7d"] is None:
             out["source"] = "usage-snapshot-empty"
     except FileNotFoundError:
@@ -426,6 +597,11 @@ def _shared_signal_budget(now: "float | None" = None) -> dict:
     if not isinstance(ts, (int, float)):
         out["source"] = "fleet-signal-no-ts"
         return out
+    # A producer from before task 12480 sends no account; it is accepted until it syncs. A
+    # stated foreign account is refused.
+    if sig.get("account", PERSONAL_ACCOUNT) != PERSONAL_ACCOUNT:
+        out["source"] = "fleet-signal-foreign-account"
+        return out
     age = ts_now - ts
     out["age_s"] = int(age)
     if age > _SIGNAL_STALE_S or age < -300:  # stale, or implausibly future-dated
@@ -433,20 +609,33 @@ def _shared_signal_budget(now: "float | None" = None) -> dict:
         return out
     # Same per-window validity guard as metrics: a window is only usable with a
     # non-empty reset (guards against a relayed fabricated "100% left").
-    if sig.get("reset_5h") and isinstance(sig.get("5h"), int) and not _reset_passed(sig["reset_5h"], ts_now):
-        out["5h"] = max(0, min(100, sig["5h"]))
-        out["reset_5h"] = sig["reset_5h"]
-    if sig.get("reset_7d") and isinstance(sig.get("7d"), int) and not _reset_passed(sig["reset_7d"], ts_now):
-        out["7d"] = max(0, min(100, sig["7d"]))
-        out["reset_7d"] = sig["reset_7d"]
+    for key in ("5h", "7d"):
+        reset = sig.get(f"reset_{key}")
+        if not (reset and isinstance(sig.get(key), int)) or _reset_passed(reset, ts_now) \
+                or not _reset_plausible(reset, key, ts_now):
+            continue
+        obs = sig.get(f"observed_ts_{key}")
+        w_age = ts_now - (obs if isinstance(obs, (int, float)) else ts)
+        if w_age > _SIGNAL_STALE_S:
+            continue
+        out[key] = max(0, min(100, sig[key]))
+        out[f"reset_{key}"] = reset
+        out[f"age_{key}_s"] = int(max(0, w_age))
     return out
+
+
+# #14795: 5h gets the same trust model as 7d. Only these sources are server-derived; the
+# usage-snapshot 5h is a local estimate and never trusted for gating.
+_SERVER_5H_SOURCES = frozenset({"statusline-metrics", "budget-ledger", "fleet-signal",
+                                "openclaw-models-status"})
 
 
 def claude_budget_left(timeout: int = 25) -> dict:
     """Remaining Claude subscription budget per window.
 
     Returns {"5h": int|None, "7d": int|None, "reset_5h": str|None,
-             "reset_7d": str|None, "source": str, "trusted_7d": bool}. `5h`/`7d`
+             "reset_7d": str|None, "source": str, "trusted_7d": bool,
+             "trusted_5h": bool, "src_5h"/"src_7d": str|None, "age_5h_s"/"age_7d_s"}. `5h`/`7d`
     are integer %-LEFT (0-100) or None when the probe can't determine them —
     callers treat None as 'don't back off', exactly like the Codex guard.
 
@@ -459,7 +648,8 @@ def claude_budget_left(timeout: int = 25) -> dict:
     (metrics, ledger, or a relayed fleet signal) — a caller may GATE decisions on 7d
     only when this flag is set."""
     out = {"5h": None, "7d": None, "reset_5h": None, "reset_7d": None,
-           "source": "", "trusted_7d": False}
+           "source": "", "trusted_7d": False, "trusted_5h": False,
+           "age_5h_s": None, "age_7d_s": None, "src_5h": None, "src_7d": None}
     used = []
 
     met = _metrics_budget()
@@ -467,6 +657,9 @@ def claude_budget_left(timeout: int = 25) -> dict:
         _ledger_update(met)
         for key in ("5h", "7d", "reset_5h", "reset_7d"):
             out[key] = met[key]
+        for w in ("5h", "7d"):
+            if met[w] is not None:
+                out[f"age_{w}_s"], out[f"src_{w}"] = met.get(f"age_{w}_s"), "statusline-metrics"
         out["trusted_7d"] = met["7d"] is not None
         used.append("statusline-metrics")
 
@@ -477,6 +670,7 @@ def claude_budget_left(timeout: int = 25) -> dict:
             if out[win] is None and led[win] is not None:
                 out[win] = led[win]
                 out[reset] = out[reset] or led[reset]
+                out[f"age_{win}_s"], out[f"src_{win}"] = led.get(f"age_{win}_s"), "budget-ledger"
                 filled = True
                 if win == "7d":
                     out["trusted_7d"] = True
@@ -490,6 +684,7 @@ def claude_budget_left(timeout: int = 25) -> dict:
             if out[win] is None and sig[win] is not None:
                 out[win] = sig[win]
                 out[reset] = out[reset] or sig[reset]
+                out[f"age_{win}_s"], out[f"src_{win}"] = sig.get(f"age_{win}_s"), "fleet-signal"
                 filled = True
                 if win == "7d":
                     out["trusted_7d"] = True  # relayed server reading, not a local estimate
@@ -503,6 +698,7 @@ def claude_budget_left(timeout: int = 25) -> dict:
             if out[win] is None and snap[win] is not None:
                 out[win] = snap[win]
                 out[reset] = out[reset] or snap[reset]
+                out[f"src_{win}"] = "usage-snapshot"   # local estimate: no server age
                 filled = True
                 # snapshot 7d stays untrusted: local estimate, known over-count
         if filled:
@@ -510,6 +706,7 @@ def claude_budget_left(timeout: int = 25) -> dict:
 
     if used:
         out["source"] = "+".join(used)
+        out["trusted_5h"] = out["src_5h"] in _SERVER_5H_SOURCES
         return out
 
     out["source"] = "openclaw-models-status"
@@ -526,6 +723,10 @@ def claude_budget_left(timeout: int = 25) -> dict:
     out["reset_5h"] = (m.group(2) or "").strip() or None
     out["reset_7d"] = (m.group(4) or "").strip() or None
     out["trusted_7d"] = out["7d"] is not None  # CLI echoes the server line
+    for w in ("5h", "7d"):
+        if out[w] is not None:
+            out[f"age_{w}_s"], out[f"src_{w}"] = 0, "openclaw-models-status"
+    out["trusted_5h"] = out["src_5h"] in _SERVER_5H_SOURCES
     return out
 
 
@@ -549,8 +750,7 @@ def _telemeter_fail_open(rc: str, min_left: int) -> int:
             counts = {}
         counts[rc] = int(counts.get(rc, 0)) + 1
         n = counts[rc]
-        with open(_FAILOPEN_COUNTS, "w") as fh:
-            json.dump(counts, fh)
+        atomic_write_json(_FAILOPEN_COUNTS, counts)
     except Exception:
         pass
     global _failopen_log
@@ -638,7 +838,7 @@ def band() -> dict:
 # independently of the shared pool. We CANNOT read a live per-model Fable meter:
 # the usage snapshot and statusline metrics expose only the shared 5h/7d windows
 # (see _snapshot_budget / _metrics_budget). So this is an ADVISORY PROXY on the
-# shared 7d window, not a fabricated per-model number. Advisory ONLY (Ant,
+# shared 7d window, not a fabricated per-model number. Advisory ONLY (the owner,
 # 2026-07-20): it warns; it never auto-switches the model. The default stays
 # Opus. If a per-model Fable meter later appears in usage-snapshot.json, wire it
 # here as the primary signal ahead of the 7d proxy.
@@ -700,7 +900,7 @@ def fable_routing_advisory(budget: "dict | None" = None) -> dict:
 # HONEST-UNKNOWN + fail-open: when 7d is unreadable (metrics+ledger+snapshot all
 # blank) or UNTRUSTED (snapshot-only 7d over-counts cache reads), band="unknown"
 # — the always-on autonomous offload default already routes work to a pool, so a
-# blind signal never STOPS offload; it just can't ESCALATE (we don't nag Ant or
+# blind signal never STOPS offload; it just can't ESCALATE (we don't nag the owner or
 # force-rotate on no data). Window-edge clamp (premortem #5): as the reset nears,
 # fraction-remaining -> 0 would explode the ratio, so it floors at
 # _RUNWAY_FRAC_FLOOR — a job minutes from the weekly reset never trips "hard" on
@@ -737,7 +937,7 @@ def fleet_pressure(budget: "dict | None" = None, now: "float | None" = None) -> 
              "pct_left_7d": int|None, "window_frac_left": float|None,
              "trusted_7d": bool, "source": str, "advisory_only": True}.
     ADVISORY ONLY: it never changes the model or blocks a run — the interactive
-    statusline reads it to tell Ant when to offload, and the router reads it for
+    statusline reads it to tell the owner when to offload, and the router reads it for
     overflow eagerness. Gates only on server-derived 7d (trusted_7d); an untrusted
     or missing 7d yields band="unknown" (see module note)."""
     ts = time.time() if now is None else now

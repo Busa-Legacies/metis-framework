@@ -16,6 +16,10 @@
 #   4. No info → print notice and exit 2
 
 set -euo pipefail
+# 18548: never let a suite inherit a git environment that points at the real repo (hooks export
+# GIT_DIR). With it set, a fixture's `git commit` / `git push origin main` in a temp dir lands in
+# the real checkout: that pushed "seed", "adv" and "addreq" commits to real main on 2026-12-02.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_PREFIX
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 TASK_QUEUE="$REPO/docs/process/task-queue.md"
@@ -32,6 +36,26 @@ if [[ "${VERIFY_SKIP:-0}" == "1" ]]; then
   echo "verify: VERIFY_SKIP=1 — manual override acknowledged for '$TASK'"
   exit 0
 fi
+
+# Read-only contract guard (#6500) before any eval: task-ready.sh runs this for every
+# candidate before a claim, so a mutating check string in tasks.json or the projection
+# would otherwise execute as the owner unattended (audit 2026-10-08 security finding 2).
+# A refused check is not a FAIL; it exits 2 so a human looks at it.
+# $2=donewhen applies the doneWhen scope (#13725): a canonical doneWhen.check must also stay
+# inside the repo (no ~/, $HOME or absolute paths), since a host probe proves nothing about
+# the change. Tier-1 Verify: lines keep the plain read-only policy.
+refuse_unless_readonly() {
+  local why
+  if ! why=$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1])
+from check_policy import assert_readonly_check, assert_worktree_bound_check
+guard = assert_worktree_bound_check if sys.argv[3] == "donewhen" else assert_readonly_check
+ok, why = guard(sys.argv[2])
+print(why); sys.exit(0 if ok else 1)' "$REPO/scripts/lib" "$1" "${2:-readonly}"); then
+    echo "verify: check REFUSED for '$TASK' — $why"
+    echo "  Not executed. Fix the check to a read-only, repo-relative probe, or confirm manually."
+    exit 2
+  fi
+}
 
 # ── tier 0: canonical doneWhen.check from tasks.json ─────────────────────────
 #
@@ -85,7 +109,10 @@ PYEOF
     echo "verify: running canonical doneWhen.check from tasks.json for '$TASK'"
     echo "  cmd: $CMD"
     echo ""
-    if (cd "$REPO" && eval "$CMD"); then
+    refuse_unless_readonly "$CMD" donewhen
+    # Sandboxed (#13715): env -i, throwaway HOME, minimal PATH, cwd $REPO; output is
+    # echoed redacted and summarized as rc + sha256. Never an eval as the owner.
+    if python3 "$REPO/scripts/lib/output_hygiene.py" check "$REPO" "$CMD"; then
       echo ""
       echo "✓ PASS — doneWhen.check passed"
       exit 0
@@ -164,7 +191,19 @@ if [[ -n "$VERIFY_CMD" ]]; then
   echo "verify: running explicit Verify command for '$TASK'"
   echo "  cmd: $VERIFY_CMD"
   echo ""
-  if (cd "$REPO" && eval "$VERIFY_CMD"); then
+  # #14685: one check per Verify line. extract_field joins several Verify lines with newlines;
+  # passed as one string, a newline would act as a second command in sh, so check_exec refuses
+  # it. Every line is policy-gated first (a refused line runs nothing), then each runs on its
+  # own (no eval, no shell, scrubbed host env); all must pass.
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && refuse_unless_readonly "$line"
+  done <<< "$VERIFY_CMD"
+  VERIFY_RC=0
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    python3 "$REPO/scripts/lib/check_exec.py" run "$REPO" "$line" || VERIFY_RC=1
+  done <<< "$VERIFY_CMD"
+  if [[ "$VERIFY_RC" -eq 0 ]]; then
     echo ""
     echo "✓ PASS — task verification passed"
     exit 0

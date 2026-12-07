@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # checkout-guard.sh — PreToolCall hook for Edit|Write
 #
-# Lock-for-everyone (Ant 2026-07-31): if the file being edited is inside a repo that
+# Lock-for-everyone (the owner 2026-07-31): if the file being edited is inside a repo that
 # uses the agent checkout protocol, this session MUST hold a live checkout lease or the
 # Edit/Write is DENIED — the owner's own interactive sessions included. Fails OPEN on any
 # uncertainty (corrupt/missing state file) so a transient data problem can't wedge every
@@ -155,7 +155,7 @@ main() {
         exit 0
     fi
 
-    # ── Lock-for-everyone (Ant 2026-07-31): a live lease is required for ANY repo write ──
+    # ── Lock-for-everyone (the owner 2026-07-31): a live lease is required for ANY repo write ──
     # Every session — the owner's own interactive sessions included — must hold a live checkout
     # lease to Edit/Write any file under the repo. This closes the gap where the state/ DENY
     # above covered only the governed board while the rest of the repo (code, docs, hooks)
@@ -218,7 +218,7 @@ main() {
         ' "$STATE_FILE" 2>/dev/null || echo "")
         local others="none"
         [[ -n "$active_agents" ]] && others="$active_agents"
-        local reason="CHECKOUT REQUIRED (deny): editing $(basename "$fp") in $REPO_ROOT, but this session holds no live checkout lease. This repo requires a lease before ANY Edit/Write (lock-for-everyone, Ant 2026-07-31). Claim one via Bash first, then retry: for a GitHub issue -> scripts/agent-checkout <issue> --agent <name> --auto-worktree; for ad-hoc work -> python3 scripts/agent-work.py claim '<short label>' --agent <name>. Governance scripts write state via Bash and are unaffected. Other active leases: ${others}."
+        local reason="CHECKOUT REQUIRED (deny): editing $(basename "$fp") in $REPO_ROOT, but this session holds no live checkout lease. This repo requires a lease before ANY Edit/Write (lock-for-everyone, the owner 2026-07-31). Claim one via Bash first, then retry: for a GitHub issue -> scripts/agent-checkout <issue> --agent <name> --auto-worktree; for ad-hoc work -> python3 scripts/agent-work.py claim '<short label>' --agent <name>. Governance scripts write state via Bash and are unaffected. Other active leases: ${others}."
         jq -n --arg r "$reason" '{
           hookSpecificOutput: {
             hookEventName: "PreToolUse",

@@ -78,7 +78,7 @@ if [ -n "$pct" ]; then
 fi
 
 # ── Rate limits (5h + weekly) — 5h shown >=40%, weekly >=10% for awareness ────
-# Weekly is the scarce cap Ant most wants to track, so it surfaces at a low floor;
+# Weekly is the scarce cap the owner most wants to track, so it surfaces at a low floor;
 # 5h only matters under active pressure, so it stays hidden until 40%.
 # `round` (done in the single jq pass above) normalises the API's fractional
 # percentages to integers so the bash -ge tests never error on a float (#125).
@@ -97,7 +97,7 @@ fi
 # firm/hard (soft = silent, no noise) and ONLY when the reset epoch is present (an absent
 # rate_limits block writes 7d=0 via `// 0`; showing that as "hard" would be a fabricated
 # signal). This is the interactive-seat nudge to spin up an offload session / conserve —
-# advisory only, never auto-routes the interactive session (Ant 2026-07-31).
+# advisory only, never auto-routes the interactive session (the owner 2026-07-31).
 pressure_part=""
 if [ -n "$j_m7r" ] && [ "$j_m7r" -eq "$j_m7r" ] 2>/dev/null; then
   pressure_part=$(awk -v used="${j_r7:-0}" -v reset="$j_m7r" -v now="$(date +%s)" 'BEGIN{
@@ -116,7 +116,40 @@ fi
 # are rounded to integers so downstream integer parsers/compares are safe; resets
 # are epoch seconds so consumers can reason about reset proximity instead of mtime.
 session_id="$j_session_id"
+# Which fleet account this session bills (task 12480): claude_budget meters only files stamped
+# with the account it is reading, so another seat's usage never moves the personal number.
+# Mirrors claude_budget.account_label(). Cached per session (the account cannot change mid-
+# session); the token reaches grep on stdin, never argv.
+_claude_account_label() {
+  local cfg="${CLAUDE_CONFIG_DIR%/}" base f name
+  if [ -n "$cfg" ]; then
+    base="${cfg##*/}"
+    case "$base" in
+      .claude) echo personal ;;
+      .claude-?*) echo "${base#.claude-}" ;;
+      *) echo unknown ;;
+    esac
+    return
+  fi
+  if [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then echo personal; return; fi
+  for f in "$HOME/.claude-oauth.env" "$HOME"/.claude-*-oauth.env; do
+    [ -f "$f" ] || continue
+    if printf '%s\n' "$CLAUDE_CODE_OAUTH_TOKEN" | grep -qF -f - "$f" 2>/dev/null; then
+      name="${f##*/}"
+      if [ "$name" = ".claude-oauth.env" ]; then echo personal
+      else name="${name#.claude-}"; echo "${name%-oauth.env}"; fi
+      return
+    fi
+  done
+  echo unknown
+}
 if [ -n "$session_id" ]; then
+  _acct_cache="/tmp/claude-session-${session_id}.account"
+  account=$(cat "$_acct_cache" 2>/dev/null)
+  if [ -z "$account" ]; then
+    account=$(_claude_account_label)
+    printf '%s\n' "$account" > "$_acct_cache" 2>/dev/null
+  fi
   m5="${j_r5:-0}"
   m5r="$j_m5r"
   m7="${j_r7:-0}"
@@ -136,6 +169,7 @@ if [ -n "$session_id" ]; then
     printf 'RATE_LIMITS_RAW=%s\n' "$rate_raw"
     printf 'CTX_PCT=%s\n' "${mctx:-0}"
     printf 'LAST_API_TS=%s\n' "${last_api_ts}"
+    printf 'ACCOUNT=%s\n' "${account:-unknown}"
   } > "/tmp/claude-session-${session_id}.metrics"
 fi
 
@@ -144,7 +178,7 @@ fi
 # main-session Opus that NO automation touches (~184 main turns per dispatched
 # job). This surfaces THIS session's live turn count so that interactive burn is
 # visible for self-regulation — proposal 1 of the 235B main-burn design, PASSIVE
-# variant only (Ant: "passive statusline only" — display, never a nudge/interrupt).
+# variant only (the owner: "passive statusline only" — display, never a nudge/interrupt).
 # Cheap by construction: a tiny per-session state file parsed with builtin `read`
 # and written with `printf` — NO process fork on the render hot path (the same
 # load-collapse constraint the single-jq-parse above exists to honour). Wholly
@@ -217,7 +251,16 @@ segments=()
 [ -n "$git_part"     ] && segments+=("$git_part")
 [ -n "$model_part"   ] && segments+=("$model_part")
 [ -n "$ctx_part"     ] && segments+=("$ctx_part")
-[ -n "$rate_part"    ] && segments+=("$rate_part")
+# Say which account the budget describes (task 16725): the label and the main interactive seat
+# are both the Example login; the gmail pools are the Personal and Max plans.
+if [ -n "$rate_part" ]; then
+  case "${account:-personal}" in
+    personal|example) rate_part="Example ${rate_part}" ;;
+    personal-gmail)  rate_part="Personal ${rate_part}" ;;
+    example-gmail)    rate_part="Max ${rate_part}" ;;
+  esac
+  segments+=("$rate_part")
+fi
 [ -n "$pressure_part" ] && segments+=("$pressure_part")
 [ -n "$burn_part"    ] && segments+=("$burn_part")
 [ -n "$rc_part"      ] && segments+=("$rc_part")

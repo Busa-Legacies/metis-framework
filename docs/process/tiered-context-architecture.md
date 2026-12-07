@@ -1,3 +1,15 @@
+---
+title: Tiered Context Architecture
+type: process
+tags: [process, architecture]
+related:
+- docs/design-guidelines.md
+- docs/process/assistant-comms.md
+- docs/process/decision-doctrine.md
+- docs/process/jay-lanes.md
+- docs/process/task-pickup-and-lifecycle-standard.md
+code: [ClaudeCode/CLAUDE.md, ClaudeCode/mirror-manifest.json, workspace/AGENTS.md, scripts/close-integrity-check.sh, scripts/context-budget-check.py, scripts/platform-parity-check.py]
+---
 # Tiered Context Architecture
 
 How every agent (Claude Code, Codex, OpenClaw lanes) gets the right protocol context **just-in-time**

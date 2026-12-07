@@ -34,7 +34,7 @@ Any actionable signals not already queued become tasks per step 7.
 ```bash
 ~/.local/bin/jlane --agent scribe --message "OUTPUT ONLY THE LOG FILE BODY — no preamble, no 'I have composed', no closing remarks. First word of your response = first word of the file.
 
-Compose a daily-log entry for $(date +%Y-%m-%d). Format: # Daily Log — YYYY-MM-DD, then ## What happened / ## Ant preferences noted / ## Open threads / ## Lessons (omit sections with nothing to say).
+Compose a daily-log entry for $(date +%Y-%m-%d). Format: # Daily Log — YYYY-MM-DD, then ## What happened / ## the owner preferences noted / ## Open threads / ## Lessons (omit sections with nothing to say).
 
 Session summary: [summary]"
 ```
@@ -63,11 +63,11 @@ Exit 1 = the log is over the 60-line contract. **DISTILL, don't truncate** — r
 scripts/close-boundary-advance.sh workspace/memory/YYYY-MM-DD.md
 ```
 
-This loops the gap-check + auto-attribution cycle until the range is fully covered, then **immediately** writes `closed-at: SHA` to the log. The tight check→write window (milliseconds) defeats the concurrent-commit race.
+This loops the gap-check + auto-attribution cycle until the range is fully covered, then **immediately** appends `closed-at: SHA` to the log and commits it under the sync lock. A plain append can be lost to the daemon's pre-pull stash.
 
 - Exit 0 → boundary written; continue
 - Exit 1 → >10 iterations (very unlikely); fall back to the manual path in the script's error message
 
-Then assert: `test -f workspace/memory/YYYY-MM-DD.md && grep -q "$(date +%Y-%m-%d)" workspace/memory/YYYY-MM-DD.md`
+Then assert the COMMITTED copy, not the working tree: `test -f workspace/memory/YYYY-MM-DD.md && git show HEAD:workspace/memory/YYYY-MM-DD.md | grep -q '^closed-at: ' && echo "boundary committed"`
 
-If the file doesn't exist or doesn't contain today's date: **STOP and surface the failure** — do not silently continue the close.
+If the file doesn't exist or HEAD's copy has no `closed-at:` line: **STOP and surface the failure** — do not silently continue the close (2026-11-14: a marker that was only appended was stashed by the sync daemon and never reached main).

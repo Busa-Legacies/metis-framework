@@ -1,3 +1,10 @@
+---
+title: 'DR-0004: Audited correct-state escape hatch for the forward-only task DAG'
+type: decision-record
+tags: [process, decisions, tasks, decision, research]
+related: []
+code: [scripts/update-tier1-state.py]
+---
 # DR-0004: Audited correct-state escape hatch for the forward-only task DAG
 
 - **Status:** Accepted

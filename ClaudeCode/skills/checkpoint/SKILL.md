@@ -4,6 +4,8 @@ slug: checkpoint
 version: 1.0.0
 description: "Bank a completed task mid-session — commit with intent, refresh forward state, keep working. Non-terminating; a strict subset of /end."
 argument-hint: "[label (optional)]"
+triggers: ["checkpoint", "bank this", "save progress"]
+phase: 8
 ---
 
 This is a light, NON-TERMINATING close. Its job is **banking a finished task** — commit verified work with intent so the next step continues cleanly and the meaningful commit lands ahead of the auto-sync timer.
@@ -19,8 +21,8 @@ This is a light, NON-TERMINATING close. Its job is **banking a finished task** �
 bash scripts/task-verify.sh "<current-task-label>"
 ```
 - Exit 0 (PASS) → proceed.
-- Exit 1 (FAIL) → STOP. Surface the failure to Ant. Do not commit until fixed.
-- Exit 2 (manual) → the script prints the "Done when:" criterion. Confirm with Ant, then re-run with `VERIFY_SKIP=1 bash scripts/task-verify.sh ...` to acknowledge and proceed.
+- Exit 1 (FAIL) → STOP. Surface the failure to the owner. Do not commit until fixed.
+- Exit 2 (manual) → the script prints the "Done when:" criterion. Confirm with the owner, then re-run with `VERIFY_SKIP=1 bash scripts/task-verify.sh ...` to acknowledge and proceed.
 - No task-queue.md entry (ad-hoc work) → skip this step; note it in the commit message.
 
 ## Step 0.5 — Runtime verification gate
@@ -28,11 +30,11 @@ Before committing, ask: does the work have a runtime surface reachable right now
 
 - **Reachable** (server startable, CLI runnable, UI drivable) → exercise the changed code path, capture evidence (pane output, response body, screenshot), and cite it in the checkpoint commit message body. This is MY job — never write "smoke test X" as a next action when the tools are available.
 - **No surface** (docs-only, types-only, build config with no behavioral diff) → skip; note "no runtime surface" in the commit message.
-- **Genuine blocker** (requires other hardware, Ant's credentials, destructive live target, network-gated service) → skip; **name the blocker explicitly** in the checkpoint output — a bare "couldn't test" is not acceptable.
+- **Genuine blocker** (requires other hardware, the owner's credentials, destructive live target, network-gated service) → skip; **name the blocker explicitly** in the checkpoint output — a bare "couldn't test" is not acceptable.
 
-**UI-fix freshness gate (#520 — the one Ant keeps catching):** a visual/layout change may be
+**UI-fix freshness gate (#520 — the one the owner keeps catching):** a visual/layout change may be
 reported done ONLY with a render captured *after* the edit (screenshot mtime **>** the changed
-file's mtime) **at the viewport the bug was reported at** (phone width ~390 when Ant flagged it on
+file's mtime) **at the viewport the bug was reported at** (phone width ~390 when the owner flagged it on
 mobile; else the reported width). A plan-phase mock, a pre-change screenshot, a render at the
 wrong viewport, or "evidence" that itself still shows the broken state does **NOT** pass — that's a
 fail, not a done. The `Verified:` line must name the viewport and that the shot post-dates the edit.
@@ -123,7 +125,7 @@ accrete stray windows across a long session:
 python3 scripts/computer_use/desktop_hygiene.py restore   # on <<MACHINE_1_ID>>; no-op if nothing was opened
 ```
 Never touches pre-existing / dirty / PROTECTED-DENIED surfaces. Use `desktop_hygiene.py clear` if
-the windows are intentionally left for Ant. Skip if the session never touched desktop control.
+the windows are intentionally left for the owner. Skip if the session never touched desktop control.
 Standard: `docs/process/desktop-control-hygiene.md`.
 
 ## Step 4 — Pivot check
@@ -133,13 +135,26 @@ python3 scripts/task-domain.py "<next-task-label>"
 ```
 - Domains **match** → continue here; rename the session (`/rename <slug>`) and proceed.
 - Domains **differ** → surface: `↪ pivot? next task is "<label>" (<domain>) — different domain. Continue here (c) or open new session (p)?`
-- Ant confirms pivot → run `scripts/session-pivot.sh "<next-task-label>"`, then escalate to full `/end`. Do NOT continue working in this session after a confirmed pivot.
+- the owner confirms pivot → run `scripts/session-pivot.sh "<next-task-label>"`, then hand off and tell the owner the session is ready for his `/end` (never run it yourself). Do NOT continue working in this session after a confirmed pivot.
+
+## Step 4.5 — Phase boundary: pick the context move
+A checkpoint usually lands on a phase boundary (plan approved, slice built, PR merged). Pick ONE move for the next phase; adapted from mattpocock/skills ask-matt (MIT).
+
+| Situation at the boundary | Move |
+|---|---|
+| Next phase needs what is in context now, and context is light (well under ~150k tokens) | **Continue** here |
+| Next phase is a different task or domain | **Pivot**: Step 4 above; the owner types `/end` |
+| Next phase needs little of this context, but the session should keep going | **Compact** (or let auto-compact run); bank first so nothing lives only in chat |
+| Next phase is a bounded chunk with a clear spec (bulk reads, codegen, a slice) | **Delegate**: a lane or subagent, keep orchestrating here |
+| Context is heavy or muddled, or the next phase is long | **Hand off**: write the handoff (`send-handoff.sh` with `suggested_skills`) and recommend a fresh session in the sign-off; never run `/end` yourself, only the owner ends a session |
+
+Name the chosen move in Step 5's `→ next:` line. Past ~150k tokens quality drops, so prefer compact, delegate or hand off over continue.
 
 ## Step 5 — Confirm and surface the next move
 At minimum:
 - `✓ checkpoint: <area> › <label> (<short-sha>) — banked` (or `→ pivoting`)
 - `→ next: <single highest-value next action>` from `## Next action` + open threads just refreshed
-- If anything needs Ant to verify or decide: add a `Check:` (direct question with an easy y/n answer) / `Asks:` line — don't bury it. `Verified:` is for evidence you already ran, never a chore for Ant.
+- If anything needs the owner to verify or decide: add a `Check:` (direct question with an easy y/n answer) / `Asks:` line — don't bury it. `Verified:` is for evidence you already ran, never a chore for the owner.
 
 Do NOT run any `/end` terminal ceremony during a normal (non-pivot) checkpoint: no Scribe daily-log, no self-review, no task-queue sweep.
 

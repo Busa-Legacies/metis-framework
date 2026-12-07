@@ -23,6 +23,9 @@ SAFETY GUARDS:
 """
 from __future__ import annotations
 import argparse, json, pathlib, sys
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "lib"))
+from tier1_state_io import dump_json, tasks_lock  # noqa: E402  atomic write (#511, #14320) + board flock (#14655)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TASKS = ROOT / "docs/process/state/tasks.json"
@@ -67,7 +70,13 @@ def main(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--apply", action="store_true", help="write changes (default: dry run)")
     args = ap.parse_args(argv)
+    # #14655: load -> plan -> write is one window under the board flock, so a concurrent governed
+    # update between our read and our write cannot be silently dropped by this rewrite.
+    with tasks_lock(TASKS):
+        return _run(args)
 
+
+def _run(args):
     doc = json.loads(TASKS.read_text())
     to_archive, kept_refs, already = plan(doc)
 
@@ -100,8 +109,8 @@ def main(argv):
     doc["tasks"] = [t for t in doc["tasks"] if t.get("taskId") not in arch_ids]
     doc["archivedIds"] = sorted(set(doc.get("archivedIds", [])) | arch_ids)
 
-    ARCHIVE.write_text(json.dumps(archive_doc, indent=2, ensure_ascii=False) + "\n")
-    TASKS.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    dump_json(ARCHIVE, archive_doc)  # archive first: a kill between the two never loses a task
+    dump_json(TASKS, doc)
     print(f"✓ archived {len(to_archive)} task(s) -> {ARCHIVE.name}; active tasks.json now holds "
           f"{len(doc['tasks'])} (tombstones: {len(doc['archivedIds'])}).")
     return 0

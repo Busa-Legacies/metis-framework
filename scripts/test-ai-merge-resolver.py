@@ -87,6 +87,14 @@ check(M.blast_radius_ok(CONFLICT, "PRE\n" + good) is True,
 # --- RESOLVABLE_EXT sanity: governed-state JSON is intentionally NOT auto-resolved
 check(".py" in M.RESOLVABLE_EXT and ".sh" in M.RESOLVABLE_EXT, "ext: code types must be resolvable")
 
+# --- #8195: the daemon's own execution surface is never AI-resolved (it self-redeploys fleet-wide)
+for _p in ("scripts/openclaw-git-sync.sh", "scripts/lib/sync-drop-audit.sh", "scripts/merge-taskstate.py",
+           "scripts/git-hooks/pre-push-secrets-guard.sh", "scripts/git-sync-unwedge.sh",
+           "ClaudeCode/hooks/hook-session-init.sh", "scripts/ai-merge-resolver.py"):
+    check(M.on_daemon_surface(_p) is True, f"daemon surface: {_p} refused")
+for _p in ("scripts/free-work.py", "projects/dashboard/app.py", "docs/process/x.md"):
+    check(M.on_daemon_surface(_p) is False, f"daemon surface: {_p} still resolvable")
+
 # --- integration: keepours ADD/ADD auto-resolves keep-ours; non-keepours add/add still defers ---
 # Models the REAL 2026-08-29 wedge: a projection artifact and its `merge=keepours` .gitattributes
 # line were introduced together, but a machine BEHIND that commit had neither at merge start — so

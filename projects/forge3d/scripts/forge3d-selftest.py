@@ -47,7 +47,7 @@ def main():
 
     # 2. Example model exists and pulls the shared libs in with include (not use,
     #    which would drop the constants): kasuga -> lantern-core -> lib/segment.scad
-    #    (which itself includes x1c.scad). cable-clip was the old example; Ant
+    #    (which itself includes x1c.scad). cable-clip was the old example; the owner
     #    deleted it via the Studio gallery 2026-07-13.
     ex = open(EXAMPLE).read()
     ok &= check("example includes lantern-core", "include <lantern-core.scad>" in ex)
@@ -131,6 +131,28 @@ def main():
                 ok &= check("split mode exits 0 when all pieces fit", rs.returncode == 0)
     else:
         print("  [SKIP] openscad not installed — structural checks only")
+
+    # 4. slice-qa bridge measurement: material at a lower layer counts as support by a real z compare,
+    #    not a 1 mm z bucket. Two controls, one each way (2026-11-08, AMIS crown lid false 96 mm bridge):
+    #    a) layer-2 line at z 0.8 over stipple pads laid at z 0.4 every 3 mm -> no open air at all
+    #       (the pads hold it; the old int(z/1.0) bucket put both layers in bucket 0 and read the full run)
+    #    b) a span at z 5 between two pillars 60 mm apart with nothing between -> ~56 mm of open air,
+    #       so the fix has not blinded the check to a real bridge
+    try:
+        sq = importlib.import_module("slice-qa")
+        pads = [(x, 0.0, 0.4) for x in range(0, 100, 3)]
+        spans_a = sq.real_bridge_spans([(0.0, 0.0, 99.0, 0.0, 0.8)], pads, [])
+        ok &= check("slice-qa: layer-2 run over layer-1 pads is supported", spans_a == [],
+                    f"spans={spans_a}")
+        pillars = [(0.0, 0.0, z) for z in (1.0, 2.0, 3.0, 4.0)] + [(60.0, 0.0, z) for z in (1.0, 2.0, 3.0, 4.0)]
+        spans_b = sq.real_bridge_spans([(0.0, 0.0, 60.0, 0.0, 5.0)], pillars, [])
+        ok &= check("slice-qa: pillar-to-pillar span still reads as a long bridge",
+                    bool(spans_b) and 50.0 <= max(spans_b) <= 60.0, f"spans={spans_b}")
+        bed = sq.real_bridge_spans([(0.0, 0.0, 99.0, 0.0, 0.4)], [(50.0, 0.0, 0.4)], [])
+        ok &= check("slice-qa: a bridge-labelled first-layer line is held by the bed", bed == [],
+                    f"spans={bed}")
+    except Exception as e:  # noqa: BLE001
+        ok &= check("slice-qa bridge controls ran", False, repr(e))
 
     print("RESULT:", "OK" if ok else "FAILURES")
     return 0 if ok else 1

@@ -49,6 +49,12 @@ _resolve_pybin() {
   # i.e. the exact #437 failure this resolver exists to prevent, just via the fall-through
   # instead of the PATH. Anaconda carries BOTH yaml and pytest, so it satisfies the gate
   # constraint above as well; homebrew still leads, so no other node's choice changes.
+  # 2026-10-19 (task 9213): a brew minor bump (3.14 -> 3.15) left homebrew python with NO packages,
+  # so the probe above stopped being enough. The dedicated gate venv (scripts/lib/gate-python.sh)
+  # now leads; the old candidate probe is its fallback, requiring yaml AND pytest.
+  if [ -f "$REPO/scripts/lib/gate-python.sh" ]; then
+    . "$REPO/scripts/lib/gate-python.sh"; gate_python; return
+  fi
   local c
   for c in "${METIS_PYTHON:-}" /opt/homebrew/bin/python3 /opt/anaconda3/bin/python3 /usr/bin/python3 /Library/Developer/CommandLineTools/usr/bin/python3 python3; do
     [ -n "$c" ] || continue
@@ -101,6 +107,8 @@ OPENCLAW_SPLIT_LANES="${OPENCLAW_SPLIT_LANES:-1}"
 # so pre-commit-index-sweep-guard.sh exempts our commits (it blocks OTHER actors from sweeping
 # our pre-staged state into a bare source commit — the 2026-08-23 pathspec-less-commit bug).
 export OPENCLAW_GIT_SYNC=1
+# The daemon parks and restores WIP itself, so shared-stash-guard.sh lets its stashes through (#13995).
+export GIT_ALLOW_SHARED_STASH=1
 # Silence the macOS ObjC fork-safety crash noise: after fork(), git shells out to the keychain
 # credential helper, and the Objective-C runtime aborts the child with "+[__NSCFConstantString
 # initialize] may have been in progress in another thread when fork() was called" — every push/
@@ -193,8 +201,13 @@ fi
 
 LOCK_DIR="${OPENCLAW_LOCK_DIR:-$HOME/.openclaw/locks}"   # override: isolate the lock for tests (#452)
 LOCK="$LOCK_DIR/git-sync.lock.d"   # directory lock — portable; macOS ships no flock(1)
+# Stash-to-pop window mark (14445): fleet-session-publish.py skips its ledger rewrite while this
+# exists, because a rewrite between the stash and the merge makes git refuse the merge ("Entry ...
+# not uptodate. Cannot merge") and strands every local commit. Cleared after restore_stash and on exit.
+PULL_WINDOW="$LOCK_DIR/git-sync.pulling"
 LOCK_TTL="${OPENCLAW_SYNC_LOCK_TTL:-120}"   # seconds; reclaim a pid-less lock older than this
 mkdir -p "$LOCK_DIR"
+SYNC_LOCK="$LOCK"; SYNC_LOCK_TTL="$LOCK_TTL"; SYNC_LOCK_WHO="openclaw-git-sync"   # for scripts/lib/git-sync-lock.sh
 
 # --- failure alerting (edge-triggered, one Discord ping per incident) ----------
 # The whole point of this sync is keeping every machine on one HEAD. A silent run of
@@ -214,6 +227,16 @@ FAIL_MARKER="$LOCK_DIR/git-sync.failing"
 # Keying the marker on the sha keeps the page where it matters (a DIFFERENT drop still alerts
 # immediately) and drops only the repetition of one incident.
 DROP_MARKER="$LOCK_DIR/git-sync.dropguard"
+# #8060: consecutive refusals of ONE published drop, as "<sha> <n>" in $DROP_MARKER.ticks. After
+# DROP_ACCEPT_TICKS of them the tick accepts the published tree (see the #1605 guard below).
+DROP_ACCEPT_TICKS="${OPENCLAW_SYNC_DROP_ACCEPT_TICKS:-6}"
+drop_refusal_count() {  # <sha> -> prints this refusal's count (1 on a new sha) and records it
+  local sha="$1" prev_sha prev_n n=1
+  read -r prev_sha prev_n < "$DROP_MARKER.ticks" 2>/dev/null || true
+  [ "$prev_sha" = "$sha" ] && case "$prev_n" in ''|*[!0-9]*) ;; *) n=$((prev_n+1)) ;; esac
+  printf '%s %s\n' "$sha" "$n" > "$DROP_MARKER.ticks"
+  printf '%s\n' "$n"
+}
 
 # #3685 stranding gets the same treatment, keyed on the SET OF STRANDED PATHS. The obvious key —
 # the stash sha — is useless here: a persistent stranding produces a brand-new stash every tick by
@@ -230,7 +253,7 @@ alert_discord() {
 
 on_fail_edge() {
   # Only page once the failure PERSISTS past the self-heal window — a transient wedge that
-  # auto-recovers next tick must NOT notify Ant (Ant 2026-09-02: stop paging on things that
+  # auto-recovers next tick must NOT notify the owner (the owner 2026-09-02: stop paging on things that
   # self-heal). Counter increments per failed tick and resets on any clean sync (recovery path
   # below); tune the grace with OPENCLAW_SYNC_ALERT_AFTER (consecutive failed ticks, default 3).
   local _cf="${FAIL_MARKER%.failing}.failcount"
@@ -242,10 +265,6 @@ on_fail_edge() {
   alert_discord "🔴 git-sync FAILING on $(hostname -s) for $_n ticks (self-heal did not clear it) — $(tail -n1 "$LOG" 2>/dev/null). See $LOG"
 }
 
-# Shared lock-holder helper (#452): recognize a leaked orphan (bare `sleep`
-# reparented to PID 1 after a SIGKILLed holder) so an alive-but-leaked holder is
-# reclaimed instead of wedging sync. Sourced via $REPO so the ~/.local/bin copy
-# picks it up too; degrades to legacy behavior if the lib is somehow absent.
 # Portable file mtime, epoch seconds. `stat -f %m` is BSD/macOS; on GNU coreutils -f means
 # "filesystem status", so on the Linux fleet node the BSD form does NOT cleanly fail — it can
 # succeed and emit a non-number for an mtime directive it does not know. That is why the two
@@ -263,8 +282,19 @@ portable_mtime() {  # <path> -> epoch seconds on stdout, or nothing
   printf '%s' "$_pm"
 }
 
+# The git-sync mutex has ONE implementation, scripts/lib/git-sync-lock.sh (#14595): atomic
+# owner-stamped acquire, reclaim bound to the holder it judged dead (including the #452 leaked
+# orphan `sleep`), release only of our own lock. Sourced via $REPO so the ~/.local/bin copy picks
+# it up; the copy next to this script is the fallback (tests run it against sandbox repos). With
+# no lib there is no safe way to take the lock, so the tick refuses rather than run unlocked.
 _LOCK_LIB="$REPO/scripts/lib/git-sync-lock.sh"
+[ -f "$_LOCK_LIB" ] || _LOCK_LIB="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/lib/git-sync-lock.sh"
 [ -f "$_LOCK_LIB" ] && . "$_LOCK_LIB"
+if ! command -v sync_lock_try_acquire >/dev/null 2>&1; then
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: git-sync lock library missing or outdated ($_LOCK_LIB) — skipping this tick rather than syncing without the lock" >> "$LOG"
+  exit 1
+fi
+sync_lock_log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG"; }
 
 # Silent-deletion tripwire (#1605): audit_silent_drops <pre> <head> flags files/blocks a
 # merge removed with no explicit non-merge delete commit (delete-vs-unmodified data loss).
@@ -288,77 +318,87 @@ is_heal_forward_node() {
   [ -n "$want" ] && [ "$(hostname -s 2>/dev/null | tr 'A-Z' 'a-z')" = "$want" ]
 }
 
-# Restore each silently-dropped path from its pre-drop content ON TOP of the published merge (HEAD
-# here — canonical, cannot be reset away) and commit. Returns 0 only if it actually committed a
-# heal. The one unacceptable outcome is resurrecting a DELIBERATELY-deleted file, so each path is
-# re-gated against an explicit non-merge delete commit in the incoming range (audit_silent_drops
-# already excludes those; this is defense-in-depth) before restore.
-heal_forward_drops() {  # <pre_ref> <merge> <paths-newline-separated>
-  local pre="$1" merge="$2" paths="$3" restored=0 skipped=0 p
-  while IFS= read -r p; do
-    [ -z "$p" ] && continue
-    if git log --no-merges --diff-filter=D --format=%H "$pre..$merge" -- "$p" 2>/dev/null | grep -q .; then
-      log "heal-forward SKIP $p — has an explicit non-merge delete commit in range; not resurrecting a deliberate delete"
-      skipped=$((skipped+1)); continue
-    fi
-    if git cat-file -e "$pre:$p" 2>/dev/null && git checkout "$pre" -- "$p" >> "$LOG" 2>&1; then
-      git add -- "$p" >> "$LOG" 2>&1 && restored=$((restored+1))
+# Heal every silent-drop RECORD ON TOP of the published merge (HEAD here — canonical, cannot be
+# reset away) and commit. Returns 0 only if it healed EVERY record and committed. Records come
+# straight from audit_silent_drops in its two shapes (see the lib header), split at the first TAB:
+#   <path>                 whole file dropped → restore it from its pre-drop content. The one
+#                          unacceptable outcome is resurrecting a DELIBERATELY-deleted file, so each
+#                          path is re-gated against an explicit non-merge delete commit in the
+#                          incoming range (the audit already excludes those; defense-in-depth).
+#   <path><TAB>(<reason>)  the file survives with a block lost or a state contract regressed →
+#                          SURGICAL heal via sda_heal_record_blob. Never a whole-file restore: that
+#                          reverts the peer's legitimate edits to the same file (2026-10-01 audit,
+#                          test-gap 7).
+# ALL-OR-NOTHING (#8060). The old version read every line as a bare path, so a block record was
+# "no pre-drop content", skipped, and when any whole-file record restored it still returned 0: the
+# tick pushed a PARTIAL heal, wrote healed:<sha>, and the still-dropped blocks sat on main with the
+# page suppressed. Now every record is resolved to a blob FIRST, with nothing in the tree or index
+# touched; a single unhealable record returns 1 before any mutation, and the caller takes the
+# refuse+page path instead of shipping half a fix.
+heal_forward_drops() {  # <pre_ref> <merge> <audit-records-newline-separated>
+  local pre="$1" merge="$2" records="$3" rec p why blob clean unhealable=0 skipped=0
+  local -a restore_paths=() blob_paths=() blobs=()
+  clean=$(sda_clean_merge_tree "$merge" 2>/dev/null || true)
+  while IFS= read -r rec; do
+    [ -z "$rec" ] && continue
+    p=${rec%%$'\t'*}; why=""
+    [ "$p" != "$rec" ] && why=${rec#*$'\t'}
+    if [ -z "$why" ]; then
+      if git log --no-merges --diff-filter=D --format=%H "$pre..$merge" -- "$p" 2>/dev/null | grep -q .; then
+        log "heal-forward SKIP $p — has an explicit non-merge delete commit in range; not resurrecting a deliberate delete"
+        skipped=$((skipped+1)); continue
+      fi
+      if git cat-file -e "$pre:$p" 2>/dev/null; then
+        restore_paths+=("$p")
+      else
+        log "heal-forward UNHEALABLE $p — no pre-drop content at ${pre:0:8} to restore"
+        unhealable=$((unhealable+1))
+      fi
+    elif blob=$(sda_heal_record_blob "$pre" "$merge" "$p" "$clean" 2>/dev/null); then
+      blob_paths+=("$p"); blobs+=("$blob")
     else
-      log "heal-forward SKIP $p — no pre-drop content at ${pre:0:8} to restore"
-      skipped=$((skipped+1))
+      log "heal-forward UNHEALABLE $p $why — ${blob:-surgical heal unavailable}"
+      unhealable=$((unhealable+1))
     fi
-  done <<HEALEOF
-$paths
-HEALEOF
-  [ "$restored" -gt 0 ] || return 1
-  git commit -m "heal-forward (#4861): restore $restored path(s) silently dropped by merge ${merge:0:8} (#1605)" >> "$LOG" 2>&1 || return 1
-  log "heal-forward: restored $restored path(s) on top of ${merge:0:8} (skipped $skipped)"
+  done <<HEALEOF2
+$records
+HEALEOF2
+  if [ "$unhealable" -gt 0 ]; then
+    log "heal-forward ABORTED: $unhealable record(s) unhealable — refusing to push a partial heal (#8060)"
+    return 1
+  fi
+  [ $(( ${#restore_paths[@]} + ${#blob_paths[@]} )) -gt 0 ] || return 1
+  # Apply. A failure here (disk, a racing index.lock) puts back exactly the paths it touched, so
+  # the caller's refuse or accept path starts from the published tree, not a half-applied heal.
+  local i n=0 ok=1
+  for p in "${restore_paths[@]}"; do
+    git checkout "$pre" -- "$p" >> "$LOG" 2>&1 && git add -- "$p" >> "$LOG" 2>&1 || { ok=0; break; }
+    n=$((n+1))
+  done
+  if [ "$ok" = 1 ]; then
+    for i in "${!blob_paths[@]}"; do
+      p=${blob_paths[$i]}
+      git cat-file blob "${blobs[$i]}" > "$p" 2>>"$LOG" && git add -- "$p" >> "$LOG" 2>&1 || { ok=0; break; }
+      n=$((n+1))
+    done
+  fi
+  [ "$ok" = 1 ] && git commit -m "heal-forward (#4861/#8060): restore $n record(s) silently dropped by merge ${merge:0:8} (#1605)" >> "$LOG" 2>&1 || ok=0
+  if [ "$ok" = 0 ]; then
+    log "heal-forward ABORTED mid-apply — rolling the touched path(s) back to ${merge:0:8}"
+    for p in "${restore_paths[@]}"; do git rm -q -f --cached -- "$p" >/dev/null 2>&1; rm -f -- "$p"; done
+    for p in "${blob_paths[@]}"; do git checkout "$merge" -- "$p" >/dev/null 2>&1; done
+    return 1
+  fi
+  log "heal-forward: healed $n record(s) on top of ${merge:0:8} (${#restore_paths[@]} whole-file, ${#blob_paths[@]} surgical; skipped $skipped deliberate)"
   return 0
 }
 
-# Atomic mkdir lock with stale-holder reclaim. Replaces the old flock(1) lock,
-# which silently no-op'd on macOS (no flock binary under the LaunchAgent PATH) and
-# made `! flock -n 9` true on every run — the sync skipped every tick (T-SYNC-06
-# regression, 2026-05-31). `mkdir` is atomic on POSIX, so it is a correct mutex.
-# Manual git surgery holds the SAME lock via scripts/git-lock.sh.
-# Reclaim is an ATOMIC RENAME, not a check-then-rm (audit 2026-10-01 finding 27): two acquirers
-# that both observe the same dead holder used to both `rm -rf` the directory, so the second one
-# deleted the FIRST one's freshly created lock and both proceeded. `mv` of a directory is one
-# rename(2); only one mover wins, the loser's mv fails and it falls through to a plain mkdir
-# that now correctly sees the winner's lock. The same shape is in git-lock.sh and tier1_state_io.py.
-reclaim_lock_dir() {  # <reason> -> 0 if THIS caller won the reclaim
-  local _r="$LOCK.reclaim.$$"
-  if mv "$LOCK" "$_r" 2>/dev/null; then
-    rm -rf "$_r"
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] reclaimed $1" >> "$LOG"
-    return 0
-  fi
-  return 1   # another acquirer moved it first — they own the reclaim
-}
-acquire_lock() {
-  if mkdir "$LOCK" 2>/dev/null; then echo $$ > "$LOCK/pid"; return 0; fi
-  local holder mtime now age
-  holder=$(cat "$LOCK/pid" 2>/dev/null)
-  if [ -n "$holder" ]; then
-    if kill -0 "$holder" 2>/dev/null; then      # holder pid is alive...
-      # ...but reclaim it if it's a leaked orphan (#452); else genuinely locked.
-      if command -v holder_is_leaked >/dev/null 2>&1 && holder_is_leaked "$holder"; then
-        reclaim_lock_dir "leaked orphan lock holder $holder (bare sleep, PPID=1)" || true
-      else
-        return 1                                 # live, legitimate holder → locked
-      fi
-    else
-      reclaim_lock_dir "stale lock (holder pid $holder is dead)" || true
-    fi
-  else
-    # no pid yet: mid-creation race or a crashed acquire. Honor TTL before stealing.
-    mtime=$(portable_mtime "$LOCK" || echo 0); now=$(date +%s); age=$(( now - mtime ))
-    [ "$age" -lt "$LOCK_TTL" ] && return 1
-    reclaim_lock_dir "pid-less lock older than ${LOCK_TTL}s (age ${age}s)" || true
-  fi
-  mkdir "$LOCK" 2>/dev/null && { echo $$ > "$LOCK/pid"; return 0; }
-  return 1
-}
+# The tick's mutex. The flock(1) lock this replaced silently no-op'd on macOS (no flock binary
+# under the LaunchAgent PATH), so the sync skipped every tick (T-SYNC-06, 2026-05-31). Manual git
+# surgery, git-sync-unwedge.sh and the tier-1 state writers hold the SAME lock through the same
+# lib. One non-blocking attempt: a dead, leaked (#452) or long-ownerless holder is reclaimed; a
+# live holder means another process is mid-operation, so this tick skips.
+acquire_lock() { sync_lock_try_acquire "$$"; }
 
 if ! acquire_lock; then
   echo "[$(date '+%Y-%m-%d %H:%M:%S')] lock held by another process — skip" >> "$LOG"
@@ -393,7 +433,7 @@ publish_git_health() {
 # EXIT trap: publish git health (every path), clean the lock and, on a genuine failure (exit 1
 # from any guard/push path below), fire the edge-triggered alert. Benign skips (wrong branch, lock
 # held, clean no-op) exit 0 -> no alert. INT/TERM (e.g. launchd shutdown) exit 130 -> no alert.
-trap 'code=$?; publish_git_health; rm -rf "$LOCK"; [ "$code" -eq 1 ] && on_fail_edge; exit $code' EXIT
+trap 'code=$?; publish_git_health; sync_lock_release_mine; rm -rf "$PULL_WINDOW"; [ "$code" -eq 1 ] && on_fail_edge; exit $code' EXIT
 
 # --- tick watchdog: one wall-clock bound for the WHOLE tick (audit 2026-10-01, findings 4/13/25) --
 # Only pushes were bounded (push_with_timeout). A hung fetch, pull, gate check (pytest on a stuck
@@ -407,12 +447,35 @@ trap 'code=$?; publish_git_health; rm -rf "$LOCK"; [ "$code" -eq 1 ] && on_fail_
 # goal is "never silent for days", not a tight bound; an overlapping tick just sees "lock held".
 TICK_DEADLINE="${OPENCLAW_SYNC_MAX_TICK:-1500}"
 _tick_watchdog_pid=""
+# #14600: ONE handler for INT and TERM. There used to be two traps: the watchdog's TERM handler
+# here, and `trap 'sync_lock_release_mine; exit 130' INT TERM` a few lines later, which silently
+# REPLACED it, so a watchdog kill exited 130 with no log, no failure count and its children still
+# running. The watchdog now drops a marker before it signals, so one handler can tell its kill
+# (log, exit 1, counted and paged) from an operator's INT/TERM (quiet 130). Either way the tick's
+# child trees are killed before the EXIT trap releases the lock.
+_WD_MARK="$LOCK_DIR/git-sync.watchdog-fired.$$"
+_on_signal() {  # <INT|TERM>
+  local _c
+  trap '' INT TERM
+  for _c in $(pgrep -P $$ 2>/dev/null); do
+    [ "$_c" = "$_tick_watchdog_pid" ] && continue
+    if command -v _kill_tree >/dev/null 2>&1; then _kill_tree "$_c"; else kill -9 "$_c" 2>/dev/null; fi
+  done
+  if [ -f "$_WD_MARK" ]; then
+    rm -f "$_WD_MARK"
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: tick exceeded ${TICK_DEADLINE}s wall-clock — watchdog terminated it (hung fetch/pull/gate/heal?); children killed, lock released, counted as a failed tick" >> "$LOG"
+    exit 1
+  fi
+  echo "[$(date '+%Y-%m-%d %H:%M:%S')] tick interrupted by SIG$1; children killed, lock released" >> "$LOG"
+  exit 130
+}
+trap '_on_signal INT' INT
+trap '_on_signal TERM' TERM
 if [ "${TICK_DEADLINE:-0}" -gt 0 ] 2>/dev/null; then
-  ( sleep "$TICK_DEADLINE"; kill -0 $$ 2>/dev/null && kill -TERM $$ 2>/dev/null ) &
+  ( sleep "$TICK_DEADLINE"; kill -0 $$ 2>/dev/null && { : > "$_WD_MARK"; kill -TERM $$ 2>/dev/null; } ) &
   _tick_watchdog_pid=$!
-  trap 'log "ERROR: tick exceeded ${TICK_DEADLINE}s wall-clock — watchdog terminated it (hung fetch/pull/gate/heal?); lock released, counted as a failed tick"; for _c in $(pgrep -P $$ 2>/dev/null); do [ "$_c" = "$_tick_watchdog_pid" ] || _kill_tree "$_c"; done; exit 1' TERM
   # Disarm the watchdog on every exit so a finished tick never leaves a stray killer behind.
-  trap 'code=$?; [ -n "$_tick_watchdog_pid" ] && kill "$_tick_watchdog_pid" 2>/dev/null; publish_git_health; rm -rf "$LOCK"; [ "$code" -eq 1 ] && on_fail_edge; exit $code' EXIT
+  trap 'code=$?; [ -n "$_tick_watchdog_pid" ] && kill "$_tick_watchdog_pid" 2>/dev/null; rm -f "$_WD_MARK"; publish_git_health; sync_lock_release_mine; rm -rf "$PULL_WINDOW"; [ "$code" -eq 1 ] && on_fail_edge; exit $code' EXIT
 fi
 
 # --- autorescue-tag hygiene (throttled, once/day) -----------------------------
@@ -440,7 +503,7 @@ if [ -x "$_ar_janitor" ]; then
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] autorescue-tag janitor (daily): $_ar_out" >> "$LOG"
   fi
 fi
-trap 'rm -rf "$LOCK"; exit 130' INT TERM
+# (INT/TERM are handled by _on_signal above, #14600.)
 
 cd "$REPO" || exit 1
 TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
@@ -501,11 +564,78 @@ mark_autosync_commit() {
 # memory-limits auto-heal can read WHICH check reddened) and is appended to $LOG. Returns the gate's
 # rc: 0 clean, 1 RED, 2 the gate itself could not run (fails closed).
 _gate_out="$LOCK_DIR/git-sync.gateout"
+
+# --- 15678: rebuild the generated docs index before every gated push ----------------------
+# docs/DOC-INDEX.yaml merges keep-ours (.gitattributes), and decision docs auto-commit as state,
+# so after a pull or a session's docs commit the index and docs/README.md lag the docs on main.
+# Main health never ran the docs checks, so the drift sat silent until it failed someone else's
+# PR (2026-11-11/12: PR 663 and PR 682 each went red four times on drift they did not cause).
+# When the outgoing commits touch docs, rerun the same three generators CI checks and commit the
+# result. Runs only from committed docs: any uncommitted doc edit would leak into the index, so a
+# dirty docs tree skips (CI stays the backstop). Fail-soft: a generator error restores the files
+# it touched and never blocks the push. Kill-switch: OPENCLAW_SYNC_DOCS_REGEN=0.
+regen_docs_generated() {
+  [ "${OPENCLAW_SYNC_DOCS_REGEN:-1}" = "1" ] || return 0
+  [ -f "$REPO/scripts/build-doc-index.py" ] && [ -f "$REPO/scripts/build-docs-map.py" ] \
+    && [ -f "$REPO/scripts/docs-tag-sweep.py" ] || return 0
+  git rev-parse --verify -q "origin/$BRANCH" >/dev/null || return 0
+  local touched dirty changed
+  touched=$(git diff --name-only "origin/$BRANCH..HEAD" -- 'docs/*.md' docs/DOC-INDEX.yaml 2>/dev/null \
+    | grep -v -e '^docs/process/state/' -e '^docs/process/task-queue\.md$' -e '^docs/process/live-status\.md$' \
+              -e '^docs/process/projects\.md$' -e '^docs/process/project-live-status\.md$' || true)
+  [ -n "$touched" ] || return 0
+  dirty=$(git status --porcelain -- docs ':(exclude)docs/process/state' ':(exclude)docs/process/task-queue.md' \
+            ':(exclude)docs/process/live-status.md' ':(exclude)docs/process/projects.md' \
+            ':(exclude)docs/process/project-live-status.md' 2>/dev/null)
+  if [ -n "$dirty" ]; then
+    log "docs regen skipped: uncommitted doc edits in the tree (CI checks the index)"
+    return 0
+  fi
+  if ! { "$PYBIN" "$REPO/scripts/docs-tag-sweep.py" --write \
+         && "$PYBIN" "$REPO/scripts/build-doc-index.py" \
+         && "$PYBIN" "$REPO/scripts/build-docs-map.py"; } >> "$LOG" 2>&1; then
+    changed=$(git diff --name-only -- docs 2>/dev/null)
+    [ -n "$changed" ] && printf '%s\n' "$changed" | while IFS= read -r f; do git checkout -q -- "$f"; done
+    log "docs regen failed, restored; CI checks the index"
+    return 0
+  fi
+  changed=$(git diff --name-only -- docs 2>/dev/null)
+  [ -n "$changed" ] || return 0
+  # shellcheck disable=SC2086  # repo doc paths carry no spaces; word-split is the file list
+  if git commit -q -m "[auto-sync] regenerate docs index after docs change $TIMESTAMP" -- $changed >> "$LOG" 2>&1; then
+    log "regenerated docs index ($(printf '%s\n' "$changed" | grep -c .) file(s))"
+  else
+    log "docs regen commit failed; CI checks the index"
+  fi
+  return 0
+}
+
 run_prepush_gate() {
+  regen_docs_generated
   GATE_BRANCH="$BRANCH" PYBIN="$PYBIN" METIS_HOME="$REPO" \
     "$PYBIN" "$REPO/scripts/autosync_prepush_gate.py" > "$_gate_out" 2>&1
   local rc=$?
   cat "$_gate_out" >> "$LOG"
+  return "$rc"
+}
+
+# #14600: fetch and pull were unbounded, and bash defers a signal trap until a FOREGROUND child
+# exits, so a hung fetch also blocked the watchdog's handler. Run the git call in the background
+# and `wait` (interruptible), hard-kill its whole tree past the bound, return non-zero so the
+# caller's normal failure path runs. Output goes wherever the caller redirected this function.
+# Tune: OPENCLAW_SYNC_FETCH_TIMEOUT (fetch, default 180s), OPENCLAW_SYNC_PULL_TIMEOUT (pull,
+# merge drivers included, default 300s).
+FETCH_TIMEOUT="${OPENCLAW_SYNC_FETCH_TIMEOUT:-180}"
+PULL_TIMEOUT="${OPENCLAW_SYNC_PULL_TIMEOUT:-300}"
+git_with_timeout() {  # <seconds> <git subcommand+args>
+  local secs="$1" pid rc watcher; shift
+  git "$@" &
+  pid=$!
+  ( sleep "$secs"; kill -0 "$pid" 2>/dev/null \
+      && { echo "[$(date '+%Y-%m-%d %H:%M:%S')] ERROR: git $1 exceeded ${secs}s wall-clock — killing its process tree" >> "$LOG"; _kill_tree "$pid"; } ) &
+  watcher=$!
+  wait "$pid" 2>/dev/null; rc=$?
+  kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null
   return "$rc"
 }
 
@@ -534,7 +664,56 @@ push_with_timeout() {  # args: the git subcommand+args, e.g. `push origin main`
 #      doesn't wedge every cycle. Local edits stay safe in the stash.
 # STASH_SHA (the stash commit's stable hash, captured at push) is the identity;
 # stash@{N} positions shift as stashes are added/dropped and must not be trusted.
+# Snapshot the live tree to refs/openclaw/pre-reset/* before any `reset --hard` (security audit
+# 2026-10-08 finding 5, #8195). Stash-then-pop is not a transaction on a shared clone: a lane,
+# hook or editor that writes while a pull runs merge drivers or the AI resolver loses that write
+# to the reset, and the stash only holds the pre-tick version. A throwaway index copy (stat cache
+# kept, so it is cheap) captures the tree even with unmerged entries from a conflicted pop. Only a
+# tree that differs from HEAD is kept; the newest 20 refs survive.
+snapshot_before_reset() {  # <label>
+  local tmpidx tree head_tree snap ref
+  tmpidx=$(mktemp "${TMPDIR:-/tmp}/git-sync-prereset.XXXXXX") || return 0
+  cp "$(git rev-parse --git-path index)" "$tmpidx" 2>/dev/null || { rm -f "$tmpidx"; return 0; }
+  if GIT_INDEX_FILE="$tmpidx" git add -A >/dev/null 2>&1 \
+     && tree=$(GIT_INDEX_FILE="$tmpidx" git write-tree 2>/dev/null); then
+    head_tree=$(git rev-parse -q --verify 'HEAD^{tree}' 2>/dev/null)
+    if [ -n "$tree" ] && [ "$tree" != "$head_tree" ] \
+       && snap=$(git commit-tree "$tree" -p HEAD -m "git-sync pre-reset snapshot ($1) $TIMESTAMP" 2>/dev/null); then
+      ref="refs/openclaw/pre-reset/$(date '+%Y%m%dT%H%M%S')-$1"
+      git update-ref "$ref" "$snap" 2>>"$LOG" && log "pre-reset snapshot of the live tree kept at $ref (${snap:0:8})"
+    fi
+  fi
+  rm -f "$tmpidx"
+  git for-each-ref --sort=-refname --format='%(refname)' refs/openclaw/pre-reset/ 2>/dev/null \
+    | tail -n +21 | while IFS= read -r ref; do git update-ref -d "$ref" 2>/dev/null; done
+  return 0
+}
+
+# #886d: true when a pull can run WITHOUT a stash during an active edit session: git proves in
+# memory (merge-tree, no working-tree or index writes) that HEAD + origin merge cleanly, and none of
+# the paths that merge would change are dirty (tracked changes or untracked files). Any error or
+# doubt returns false, which keeps the old defer.
+nostash_pull_safe() {
+  local _mt _tree _incoming _dirty
+  _incoming=$(git rev-list --count "HEAD..origin/$BRANCH" 2>/dev/null) || return 1
+  [ "${_incoming:-0}" -eq 0 ] && return 0          # nothing to merge: the pull is a no-op
+  _mt=$(git merge-tree --write-tree HEAD "origin/$BRANCH" 2>/dev/null) || return 1   # conflict or old git
+  _tree=$(printf '%s\n' "$_mt" | head -1)
+  [ -n "$_tree" ] || return 1
+  _dirty=$( { git diff --no-renames --name-only HEAD 2>/dev/null; git ls-files --others --exclude-standard 2>/dev/null; } | sort -u)
+  [ -z "$_dirty" ] && return 0
+  git diff --no-renames --name-only HEAD "$_tree" 2>/dev/null | sort -u | comm -12 - <(printf '%s\n' "$_dirty") | grep -q . && return 1
+  return 0
+}
+
 restore_stash() {
+  local _rc=0
+  _restore_stash_inner || _rc=$?
+  rm -f "$PULL_WINDOW" 2>/dev/null
+  return "$_rc"
+}
+
+_restore_stash_inner() {
   [ -n "${STASH_SHA:-}" ] || return 0
   local ref
   ref=$(git stash list --format='%gd %H' 2>/dev/null | awk -v s="$STASH_SHA" '$2==s{print $1; exit}')
@@ -551,6 +730,7 @@ restore_stash() {
   # Pop conflicted: discard the half-applied result so NO markers reach the working
   # tree (the wedge), and keep the stash so the edits aren't lost. HEAD (incl. any
   # merge commit from the pull) is retained — only the stash application is undone.
+  snapshot_before_reset pop-conflict
   git reset --hard HEAD >> "$LOG" 2>&1 || true
 
   # "Preserved" is only true if somebody eventually LOOKS (#3685). Nobody did: a conflicted
@@ -573,28 +753,43 @@ restore_stash() {
   # tick-churned *.jsonl with no union attribute) is kept + parked locally but stays quiet, so
   # the alert keeps meaning "real work may be stranded" (no cry-wolf, #3459).
   local _drivers=" keepours union leasestate taskstate projectstate healthchecks frontierledger memindex workingcontext exampledelegations "
-  local _tracked="" _untracked="" _source="" _kept="" _alert="" _p _drv
-  _tracked=$(git diff --name-only "${STASH_SHA}^1" "$STASH_SHA" 2>/dev/null)
+  local _tracked="" _untracked="" _source="" _kept="" _alert="" _p _drv _merged=0 _restored=0
+  # -z: git otherwise C-quotes names with non-ASCII, quotes, tabs or backslashes, and a quoted
+  # name resolves to nothing. --no-renames: a local `git mv a b` must list BOTH the deletion of a
+  # and the new b, or the rename is half-restored (18443 review).
+  _tracked=$(git diff -z --no-renames --name-only "${STASH_SHA}^1" "$STASH_SHA" 2>/dev/null | tr '\0' '\n')
   if git rev-parse -q --verify "${STASH_SHA}^3" >/dev/null 2>&1; then
-    _untracked=$(git ls-tree -r --name-only "${STASH_SHA}^3" 2>/dev/null)
+    _untracked=$(git ls-tree -z -r --name-only "${STASH_SHA}^3" 2>/dev/null | tr '\0' '\n')
   fi
   _source="__ALL__"   # classifier lib missing -> treat every kept tracked path as alert-worthy
   if [ -f "$REPO/scripts/lib/source-pathspec.sh" ]; then
     # shellcheck source=/dev/null
     . "$REPO/scripts/lib/source-pathspec.sh" 2>/dev/null || true
     if [ "${#SOURCE_EXCLUDES[@]}" -gt 0 ] 2>/dev/null; then
-      _source=$(git diff --name-only "${STASH_SHA}^1" "$STASH_SHA" -- "${SOURCE_EXCLUDES[@]}" 2>/dev/null)
+      _source=$(git diff -z --no-renames --name-only "${STASH_SHA}^1" "$STASH_SHA" -- "${SOURCE_EXCLUDES[@]}" 2>/dev/null | tr '\0' '\n')
     fi
   fi
   while IFS= read -r _p; do
     [ -n "$_p" ] || continue
     if _stash_path_authored "$_p"; then
+      if _stash_restore_clean_path "$_p" tracked; then _restored=$((_restored + 1)); continue; fi
       _kept="${_kept}${_p}"$'\n'; _alert="${_alert}${_p}"$'\n'; continue
     fi
     _drv=$(git check-attr merge -- "$_p" 2>/dev/null | sed -n 's/.*: merge: //p')
     if [ -n "$_drv" ] && [ "${_drivers#* $_drv }" != "$_drivers" ]; then
-      continue   # driver-owned regenerable state
+      # #14565: driver-owned is NOT the same as disposable. tasks.json / leases / projects.json
+      # carry local edits made before the pull; dropping the stash lost them. Re-apply the
+      # stashed side through the path's own merge driver (3-way vs the incoming HEAD). Only a
+      # clean driver merge lets the path count as handled; anything else keeps the stash.
+      if _stash_merge_driver_path "$_p" "$_drv"; then
+        _merged=$((_merged + 1)); continue
+      fi
+      if _stash_restore_clean_path "$_p" tracked; then _restored=$((_restored + 1)); continue; fi
+      log "stash restore: driver '$_drv' could not merge $_p — keeping the stash"
+      _kept="${_kept}${_p}"$'\n'; continue
     fi
+    # 18443: the pull left this path alone, so the stashed version goes straight back.
+    if _stash_restore_clean_path "$_p" tracked; then _restored=$((_restored + 1)); continue; fi
     _kept="${_kept}${_p}"$'\n'
     if [ "$_source" = "__ALL__" ] || printf '%s\n' "$_source" | grep -qxF -- "$_p"; then
       _alert="${_alert}${_p}"$'\n'
@@ -602,15 +797,16 @@ restore_stash() {
   done <<< "$_tracked"
   while IFS= read -r _p; do
     [ -n "$_p" ] || continue
-    _kept="${_kept}${_p}"$'\n'; _alert="${_alert}${_p}"$'\n'   # untracked = new content: always keep
+    if _stash_restore_clean_path "$_p" untracked; then _restored=$((_restored + 1)); continue; fi
+    _kept="${_kept}${_p}"$'\n'; _alert="${_alert}${_p}"$'\n'   # untracked = new content: keep unless restored
   done <<< "$_untracked"
 
   if [ -z "$_kept" ]; then
-    # Every path is driver-owned regenerable state; reset --hard above already restored the
-    # correct merged tree, so DROP the stash (ROOT CAUSE of #3459: keeping these orphaned a
+    # Every path is back in the working tree (restored as-is, 18443, or merged by its driver,
+    # #14565) or is regenerable state the reset already rebuilt, so DROP the stash (ROOT CAUSE of #3459: keeping these orphaned a
     # stash near-every dirty tick and tripped gitsync-drift daily).
     if git stash drop "$ref" >> "$LOG" 2>&1; then
-      log "stash pop conflict after pull — restored clean tree; stash ($ref) held only regenerable driver-owned state (no source), dropped to prevent orphan accumulation (#3459)."
+      log "stash pop conflict after pull — stash ($ref) fully restored file by file: $_restored path(s) put back as-is (18443), $_merged re-applied through their merge driver (#14565); stash dropped to prevent orphan accumulation (#3459)."
     else
       log "WARNING: stash pop conflict after pull — restored clean tree; churn-only stash ($ref) drop failed, left in place (prune/reconcile will retire it)."
     fi
@@ -618,7 +814,7 @@ restore_stash() {
     return 1
   fi
 
-  log "WARNING: stash pop conflict after pull — restored clean tree; local edits preserved in stash ($ref). Resolve with 'git stash pop $ref' then push."
+  log "WARNING: stash pop conflict after pull — $_restored path(s) put back as-is, $_merged merged by driver; $(printf '%s' "$_kept" | grep -c .) path(s) could not be restored and stay in the stash ($ref): $(printf '%s' "$_kept" | head -12 | tr '\n' ' ')"
   # Durable LOCAL park for every kept stash: the stash list is capped/pruned, a ref is not.
   # Named by content tree so re-parking the same content is an idempotent no-op.
   local _park_tree
@@ -657,6 +853,114 @@ restore_stash() {
 # Authored content no driver regenerates: never droppable even when a merge driver merges it on
 # pull (MEMORY.md carries memindex, daily logs carry union, but a dropped stash still loses the
 # local un-merged entries).
+# #14565: 3-way merge one driver-owned path from the stash back into the tree after the pop was
+# undone. base = the stash's parent, ours = HEAD (incoming), theirs = the stashed local edit.
+# Returns 0 only when the merged result is written; 1 (keep the stash) on a missing blob, an
+# unconfigured driver, or a driver that exits non-zero. keepours output is regenerated wholesale,
+# so it stays disposable as before.
+# 18443: put ONE stashed path back when the pull left that path alone. A pop is all-or-nothing:
+# one dirty status file (rewritten mid-pull) made git refuse the whole stash, stranding files
+# nothing else had touched. Returns 0 only when the working tree now holds the stashed state of
+# the path (content AND mode); 1 leaves the path for the stash. Every doubt returns 1: a wrong 0
+# lets the stash be dropped with work still inside it (independent review 2026-12-02).
+#   tracked:   HEAD still equals the stash parent at this path, and the file on disk is HEAD's.
+#   untracked: nothing is at the path, or the file there is identical.
+_stash_restore_clean_path() {
+  local _p="$1" _kind="$2" _top _base _head _stashed _d _src
+  # Rollout switch (the owner 2026-11-30: <<MACHINE_2_ID>> first, then fleet). Every machine self-redeploys
+  # this script from HEAD, so a merge alone would turn this on everywhere at once. Off by default:
+  # a machine opts in with the flag file (or the env var, used by the test). Off = the pre-18443
+  # behaviour exactly (the path stays in the stash). Flip the default after a clean <<MACHINE_2_ID>> day.
+  [ "${OPENCLAW_STASH_PER_FILE:-}" = "1" ] || [ -e "$HOME/.openclaw/flags/stash-per-file-restore" ] || return 1
+  _top=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
+  # Never write through a path whose shape the pull changed: a directory where the file goes, or
+  # a file / symlink where one of its parent folders goes (restoring would unlink pulled content).
+  if [ -d "$_top/$_p" ] && [ ! -L "$_top/$_p" ]; then return 1; fi
+  _d=$(dirname -- "$_p")
+  while [ "$_d" != "." ] && [ "$_d" != "/" ]; do
+    if [ -L "$_top/$_d" ]; then return 1; fi
+    if [ -e "$_top/$_d" ] && [ ! -d "$_top/$_d" ]; then return 1; fi
+    _d=$(dirname -- "$_d")
+  done
+  _head=$(_stash_entry HEAD "$_p")
+  if [ "$_kind" = "untracked" ]; then
+    _src="${STASH_SHA}^3"
+    _stashed=$(_stash_entry "$_src" "$_p")
+    if [ -z "$_stashed" ] || [ "$_stashed" = "X" ]; then return 1; fi
+    if [ -n "$_head" ] && [ "$_head" != "$_stashed" ]; then return 1; fi   # the pull tracked another file here
+    if [ -e "$_top/$_p" ] || [ -L "$_top/$_p" ]; then
+      _stash_disk_is "$_top/$_p" "$_stashed"; return $?
+    fi
+    [ -z "$_head" ] || return 1
+  else
+    _src="$STASH_SHA"
+    _base=$(_stash_entry "${STASH_SHA}^1" "$_p")
+    _stashed=$(_stash_entry "$STASH_SHA" "$_p")
+    if [ "$_base" = "X" ] || [ "$_head" = "X" ] || [ "$_stashed" = "X" ]; then return 1; fi
+    # A path listed as changed exists on at least one side; both empty means the name did not
+    # resolve (quoting, encoding), and "nothing to do" would be a lie.
+    if [ -z "$_base" ] && [ -z "$_stashed" ]; then return 1; fi
+    if [ "$_head" = "$_stashed" ]; then                               # the pull already carries it
+      _stash_disk_is "$_top/$_p" "$_head"; return $?
+    fi
+    [ "$_head" = "$_base" ] || return 1                               # the pull changed it: conflict
+    _stash_disk_is "$_top/$_p" "$_head" || return 1                   # a writer got there first: keep
+    if [ -z "$_stashed" ]; then                                       # local deletion
+      rm -f -- "$_top/$_p" 2>/dev/null || return 1
+      _stash_disk_is "$_top/$_p" ""; return $?
+    fi
+  fi
+  (cd "$_top" && git restore --source="$_src" --worktree -- ":(literal)$_p") >> "$LOG" 2>&1 || return 1
+  _stash_disk_is "$_top/$_p" "$_stashed"
+}
+# "<mode> <blob>" for a file or symlink at <path> in <rev>, empty when absent, "X" for anything
+# else (a directory, a gitlink). Mode is part of identity: a chmod-only edit is a real change.
+_stash_entry() {
+  git ls-tree --full-tree "$1" -- "$2" 2>/dev/null | awk 'NR==1{ if ($2=="blob") print $1" "$3; else print "X" }'
+}
+# True when the file on disk is exactly <entry> ("<mode> <blob>", or empty = must be absent).
+_stash_disk_is() {
+  local _f="$1" _mode="${2%% *}" _blob="${2##* }"
+  if [ -z "$2" ]; then
+    if [ -e "$_f" ] || [ -L "$_f" ]; then return 1; fi
+    return 0
+  fi
+  if [ "$_mode" = "120000" ]; then
+    [ -L "$_f" ] || return 1
+    [ "$(printf '%s' "$(readlink "$_f")" | git hash-object --stdin 2>/dev/null)" = "$_blob" ]; return $?
+  fi
+  if [ -L "$_f" ] || [ ! -f "$_f" ]; then return 1; fi
+  if [ "$_mode" = "100755" ]; then [ -x "$_f" ] || return 1; else [ ! -x "$_f" ] || return 1; fi
+  [ "$(git hash-object -- "$_f" 2>/dev/null)" = "$_blob" ]
+}
+_stash_merge_driver_path() {
+  local _p="$1" _drv="$2" _d _cmd _rc=0 _top
+  [ "$_drv" = "keepours" ] && return 0
+  git cat-file -e "${STASH_SHA}:$_p" 2>/dev/null || return 1   # stash deleted it: keep
+  git cat-file -e "HEAD:$_p" 2>/dev/null || return 1           # pull deleted it: keep
+  _top=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
+  _d=$(mktemp -d "${TMPDIR:-/tmp}/gitsync-drv.XXXXXX") || return 1
+  git show "${STASH_SHA}^1:$_p" > "$_d/base" 2>/dev/null || : > "$_d/base"
+  if ! git show "HEAD:$_p" > "$_d/ours" 2>/dev/null || ! git show "${STASH_SHA}:$_p" > "$_d/theirs" 2>/dev/null; then
+    rm -rf "$_d"; return 1
+  fi
+  if [ "$_drv" = "union" ]; then
+    git merge-file --union "$_d/ours" "$_d/base" "$_d/theirs" >/dev/null 2>&1 || _rc=$?
+  else
+    _cmd=$(git config --get "merge.${_drv}.driver" 2>/dev/null)
+    if [ -z "$_cmd" ]; then rm -rf "$_d"; return 1; fi
+    _cmd=${_cmd//%O/$(printf '%q' "$_d/base")}
+    _cmd=${_cmd//%A/$(printf '%q' "$_d/ours")}
+    _cmd=${_cmd//%B/$(printf '%q' "$_d/theirs")}
+    _cmd=${_cmd//%P/$(printf '%q' "$_p")}
+    (cd "$_top" && sh -c "$_cmd") >/dev/null 2>&1 || _rc=$?
+  fi
+  if [ "$_rc" -ne 0 ] || grep -q '^<<<<<<< ' "$_d/ours" 2>/dev/null; then rm -rf "$_d"; return 1; fi
+  cp "$_d/ours" "$_top/$_p" || { rm -rf "$_d"; return 1; }
+  rm -rf "$_d"
+  return 0
+}
+
 _stash_path_authored() {
   case "$1" in
     ClaudeCode/memory/*|workspace/memory/*|docs/process/decisions/*) return 0 ;;
@@ -751,21 +1055,38 @@ prune_stale_foreign_stashes() {
 # wins, a FRESH lock (younger than INDEXLOCK_GRACE) is left for the in-flight op, and when lsof is
 # not available at all the grace is widened (INDEXLOCK_GRACE_NOLSOF) because mtime is then the
 # ONLY evidence — a git index op never legitimately holds the lock for ten minutes.
+# lock_holder <file>: print the pid holding <file> and return 0 when lsof answered (an empty print
+# then PROVES no holder); return 2 when lsof could not answer. lsof exits 1 both for "nobody holds it"
+# and for a failure, so the tell is stderr: a clean "no holder" prints nothing there, while a stat
+# timeout under load or a permission error does. Missing from PATH is 127. #12505: an unanswered
+# lsof used to read as "no holder" in heal_head_lock, which let the daemon steal a live-held lock.
+lock_holder() {
+  local out err rc errf
+  command -v lsof >/dev/null 2>&1 || return 2
+  errf=$(mktemp "${TMPDIR:-/tmp}/lsof-err.XXXXXX") || return 2
+  out=$(lsof "$1" 2>"$errf"); rc=$?
+  err=$(cat "$errf" 2>/dev/null); rm -f "$errf"
+  if [ "$rc" -eq 0 ] || { [ "$rc" -eq 1 ] && [ -z "$err" ]; }; then
+    printf '%s' "$out" | awk 'NR>1{print $2; exit}'
+    return 0
+  fi
+  return 2
+}
+
 heal_index_lock() {
   local index_lock lock_owner now mtime age grace="${INDEXLOCK_GRACE:-60}"
   index_lock=$(git rev-parse --git-path index.lock 2>/dev/null || true)
   [ -n "$index_lock" ] || return 0
   [ -f "$index_lock" ] || return 0
 
-  if command -v lsof >/dev/null 2>&1; then
-    lock_owner=$(lsof "$index_lock" 2>/dev/null | awk 'NR>1{print $2; exit}')
+  if lock_owner=$(lock_holder "$index_lock"); then
     if [ -n "$lock_owner" ]; then
       log "index.lock held by live pid $lock_owner at $index_lock — skip this cycle"
       return 1
     fi
   else
     grace="${INDEXLOCK_GRACE_NOLSOF:-600}"
-    log "lsof unavailable on PATH — cannot prove index.lock is ownerless; using the ${grace}s mtime grace alone"
+    log "lsof could not answer for index.lock (missing or failed) — cannot prove it is ownerless; using the ${grace}s mtime grace alone"
   fi
 
   now=$(date +%s)
@@ -826,10 +1147,14 @@ heal_head_lock() {
   [ -n "$head_lock" ] || return 0
   [ -f "$head_lock" ] || return 0
 
-  lock_owner=$(lsof "$head_lock" 2>/dev/null | awk 'NR>1{print $2; exit}')
-  if [ -n "$lock_owner" ]; then
-    log "HEAD.lock held by live pid $lock_owner at $head_lock — skip this cycle"
-    return 1
+  if lock_owner=$(lock_holder "$head_lock"); then
+    if [ -n "$lock_owner" ]; then
+      log "HEAD.lock held by live pid $lock_owner at $head_lock — skip this cycle"
+      return 1
+    fi
+  else
+    grace="${HEADLOCK_GRACE_NOLSOF:-600}"
+    log "lsof could not answer for HEAD.lock (missing or failed) — cannot prove it is ownerless; using the ${grace}s mtime grace alone"
   fi
 
   now=$(date +%s)
@@ -868,6 +1193,17 @@ TASKSTATE_DRIVER="$REPO/scripts/merge-taskstate.py"
 if [ -x "$TASKSTATE_DRIVER" ]; then
   git config merge.taskstate.name "governed task-state revision-wins merge" 2>/dev/null || true
   git config merge.taskstate.driver "python3 $TASKSTATE_DRIVER %O %A %B %P" 2>/dev/null || true
+fi
+
+# --- self-register the project-registry merge driver (idempotent) --------------
+# projects.json maps to merge=projectstate (#5080) and sits in the _drivers allowlist below, but
+# was only ever registered by hand via register-merge-drivers.sh: a fresh clone or a rewritten
+# .git/config met raw conflicts on it, which the AI resolver refuses by design (dependency audit
+# 2026-10-08 finding 10, #8195). Union by projectId, newer wins.
+PROJECTSTATE_DRIVER="$REPO/scripts/merge-projectstate.py"
+if [ -f "$PROJECTSTATE_DRIVER" ]; then
+  git config merge.projectstate.name "governed project-registry union-by-projectId newer-wins merge" 2>/dev/null || true
+  git config merge.projectstate.driver "python3 $PROJECTSTATE_DRIVER %O %A %B %P" 2>/dev/null || true
 fi
 
 # --- self-register the health-checks merge driver (idempotent) -----------------
@@ -909,6 +1245,15 @@ MEMINDEX_DRIVER="$REPO/scripts/merge-memindex.py"
 if [ -x "$MEMINDEX_DRIVER" ]; then
   git config merge.memindex.name "memory-index union+dedupe merge" 2>/dev/null || true
   git config merge.memindex.driver "python3 $MEMINDEX_DRIVER %O %A %B %P" 2>/dev/null || true
+fi
+
+# --- self-register the memory-note merge driver (idempotent) -------------------
+# Two sessions appending to the same ClaudeCode/memory note made every pull abort for ~21h
+# (2026-11-09/10). merge=memnote keeps both trailing appends; other conflicts still abort (15568).
+MEMNOTE_DRIVER="$REPO/scripts/merge-memnote.py"
+if [ -f "$MEMNOTE_DRIVER" ]; then
+  git config merge.memnote.name "memory-note trailing-append merge" 2>/dev/null || true
+  git config merge.memnote.driver "python3 $MEMNOTE_DRIVER %O %A %B %P" 2>/dev/null || true
 fi
 
 # --- self-register the working-context merge driver (idempotent) ---------------
@@ -1090,7 +1435,7 @@ fi
 # FAIL-OPEN by design: if the fetch fails (offline laptop, lock contention) _ffirst_known
 # stays 0 and the tick behaves exactly as it did before this block.
 _sync_ahead=0; _sync_behind=0; _ffirst_known=0; _ffirst_deferred=0
-if git fetch -q origin "$BRANCH" >> "$LOG" 2>&1; then
+if git_with_timeout "$FETCH_TIMEOUT" fetch -q origin "$BRANCH" >> "$LOG" 2>&1; then
   _sync_ahead=$(git rev-list --count "origin/$BRANCH..HEAD" 2>/dev/null || echo 0)
   _sync_behind=$(git rev-list --count "HEAD..origin/$BRANCH" 2>/dev/null || echo 0)
   case "$_sync_ahead$_sync_behind" in *[!0-9]*) _sync_ahead=0; _sync_behind=0 ;; *) _ffirst_known=1 ;; esac
@@ -1231,14 +1576,33 @@ if [ -n "$DIRTY_AFTER_COMMIT" ]; then
   # turn. If a Claude Edit/Write refreshed the session-editing marker within the TTL, skip this
   # tick entirely; the marker goes stale on its own when the turn ends, so sync resumes within
   # one tick. Committed work is unaffected (a clean tree never reaches this branch). This is the
-  # non-hostile fix for "the daemon swept my work mid-turn" (Ant 2026-07-21). exit 0 = benign
+  # non-hostile fix for "the daemon swept my work mid-turn" (the owner 2026-07-21). exit 0 = benign
   # skip (no failure alert). Env: OPENCLAW_EDIT_MARKER / OPENCLAW_EDIT_TTL (default 900s = the tick).
   _EDIT_MARKER="${OPENCLAW_EDIT_MARKER:-$HOME/.openclaw/session-editing}"
   _EDIT_TTL="${OPENCLAW_EDIT_TTL:-900}"
+  # 13910 (2026-11-04): the marker is only touched by Claude's Edit/Write hook, so shell edits,
+  # lanes and scheduled jobs were invisible to it and their fresh files got swept (78 stranded-
+  # source events in 30 days). Any dirty SOURCE file written within the TTL now counts as an
+  # active edit too, whatever wrote it; the #886b drift ceiling below still bounds the defer.
+  # OPENCLAW_EDIT_FILE_TTL: window for the file-age check (0 turns it off; defaults to the marker TTL).
+  _EDIT_FILE_TTL="${OPENCLAW_EDIT_FILE_TTL:-$_EDIT_TTL}"
+  _now=$(date +%s)
+  _edit_age=$(( _EDIT_TTL + 1 )); _edit_why="marker"
   if [ -f "$_EDIT_MARKER" ]; then
     _edit_mtime=$(portable_mtime "$_EDIT_MARKER" || echo 0)
-    _edit_age=$(( $(date +%s) - _edit_mtime ))
-    if [ "$_edit_age" -lt "$_EDIT_TTL" ]; then
+    _edit_age=$(( _now - _edit_mtime ))
+  fi
+  if [ "$_edit_age" -ge "$_EDIT_TTL" ] && [ "${#SOURCE_EXCLUDES[@]}" -gt 0 ] 2>/dev/null; then
+    while IFS= read -r -d '' _f; do
+      [ -f "$_f" ] || continue                     # deletions and rename sources have no mtime
+      _fm=$(portable_mtime "$_f") || continue
+      if [ $(( _now - _fm )) -lt "$_edit_age" ] && [ $(( _now - _fm )) -lt "$_EDIT_FILE_TTL" ]; then
+        _edit_age=$(( _now - _fm )); _edit_why="recently modified $_f"
+      fi
+    done < <(git status --porcelain -z -uall -- . "${SOURCE_EXCLUDES[@]}" 2>/dev/null \
+             | tr '\0' '\n' | sed -E 's/^.. //' | tr '\n' '\0')
+  fi
+  if [ "$_edit_age" -lt "$_EDIT_TTL" ]; then
       # #886b: max-drift CEILING. The per-tick defer above is correct in isolation, but
       # under sustained multi-session load the edit marker is refreshed EVERY tick and
       # never goes stale — so pull/push starve indefinitely. That is exactly how this
@@ -1249,7 +1613,7 @@ if [ -n "$DIRTY_AFTER_COMMIT" ]; then
       # machinery still protects in-flight edits, and a genuinely un-automergeable
       # divergence escalates via the existing abort+alert path instead of hiding forever.
       _MAXDRIFT="${OPENCLAW_SYNC_MAX_DRIFT:-40}"
-      git fetch --quiet origin "$BRANCH" 2>/dev/null || true
+      git_with_timeout "$FETCH_TIMEOUT" fetch --quiet origin "$BRANCH" 2>/dev/null || true
       _ahead=$(git rev-list --count "origin/$BRANCH..HEAD" 2>/dev/null || echo 0)
       _behind=$(git rev-list --count "HEAD..origin/$BRANCH" 2>/dev/null || echo 0)
       if [ "${_ahead:-0}" -lt "$_MAXDRIFT" ] && [ "${_behind:-0}" -lt "$_MAXDRIFT" ]; then
@@ -1287,20 +1651,38 @@ if [ -n "$DIRTY_AFTER_COMMIT" ]; then
           fi
         fi
         if [ "${_dirty_source:-1}" -ne 0 ]; then
-          log "active edit session (marker ${_edit_age}s < ${_EDIT_TTL}s TTL) + uncommitted SOURCE edits — deferring stash/pull this tick to avoid sweeping in-flight work (#886)"
-          exit 0
+          # #886d (2026-11-17): the defer guards against the STASH sweeping in-flight files. When
+          # there is something to sync and nostash_pull_safe proves origin's incoming commits merge
+          # cleanly and touch none of the dirty paths, skip the stash and pull + gated-push normally:
+          # git leaves untouched dirty files alone. Overlap, conflict or doubt keeps the defer.
+          # Recount: #886c(A) above may already have pushed this tick's [auto-sync] commits.
+          _ahead=$(git rev-list --count "origin/$BRANCH..HEAD" 2>/dev/null || echo 0)
+          _behind=$(git rev-list --count "HEAD..origin/$BRANCH" 2>/dev/null || echo 0)
+          if [ "${OPENCLAW_SYNC_NOSTASH_PULL:-1}" = "1" ] && [ $(( ${_ahead:-0} + ${_behind:-0} )) -gt 0 ] \
+             && nostash_pull_safe; then
+            _NOSTASH_PULL=1
+            log "#886d: active edit session (${_edit_why}, ${_edit_age}s) + dirty SOURCE, but origin's ${_behind} incoming commit(s) merge cleanly and touch none of the dirty files — pulling WITHOUT a stash (in-flight edits untouched), then the normal gated push (ahead=${_ahead})"
+          else
+            log "active edit session (${_edit_why}, ${_edit_age}s < ${_EDIT_TTL}s TTL) + uncommitted SOURCE edits — deferring stash/pull this tick to avoid sweeping in-flight work (#886)"
+            exit 0
+          fi
+        else
+          log "active edit session (${_edit_why}, ${_edit_age}s) but only regenerable STATE churn is dirty — NOT deferring, so the ledger + governed state still propagate this tick (#886c-B)"
         fi
-        log "active edit session (marker ${_edit_age}s) but only regenerable STATE churn is dirty — NOT deferring, so the ledger + governed state still propagate this tick (#886c-B)"
       else
         log "defer CEILING hit (#886b): drift ahead=${_ahead}/behind=${_behind} >= ${_MAXDRIFT} — forcing reconcile despite active edit marker (stash protects in-flight work; conflicts escalate via abort+alert)"
       fi
-    fi
   fi
   STASH_MSG="auto-sync pre-pull stash $TIMESTAMP"
+  if [ "${_NOSTASH_PULL:-0}" = "1" ]; then
+    # #886d: proven non-overlapping clean merge — no stash, so nothing in flight is ever moved.
+    echo $$ > "$PULL_WINDOW" 2>/dev/null || true
+  else
   # Give a transient LIVE index.lock (a concurrent session's git op on this shared clone)
   # up to ~1.8s to clear so the stash below doesn't needlessly degrade to a dirty-tree
   # pull under load (#0728). On timeout this is a no-op and the existing fallback runs.
   wait_for_index_lock || true
+  echo $$ > "$PULL_WINDOW" 2>/dev/null || true
   if git stash push --include-untracked -m "$STASH_MSG" >> "$LOG" 2>&1; then
     # Identify OUR stash by its unique timestamped message, not by position: a concurrent session's
     # `git stash` in the sub-second window after ours would otherwise make stash@{0} a FOREIGN stash
@@ -1314,6 +1696,7 @@ if [ -n "$DIRTY_AFTER_COMMIT" ]; then
   else
     log "WARNING: stash push failed — pulling with dirty tree"
   fi
+  fi   # _NOSTASH_PULL
 fi
 
 # --- pull remote (merge); CLASSIFY failures, don't treat every one as a conflict
@@ -1330,12 +1713,12 @@ fi
 # what the INCOMING merge changed (vs. our own local commit, already in this sha).
 PRE_PULL_HEAD=$(git rev-parse HEAD)
 PULL_OUT="$LOCK_DIR/git-sync.pull-out"
-if ! git pull --no-rebase origin "$BRANCH" > "$PULL_OUT" 2>&1; then
+if ! git_with_timeout "$PULL_TIMEOUT" pull --no-rebase origin "$BRANCH" > "$PULL_OUT" 2>&1; then
   cat "$PULL_OUT" >> "$LOG"
   if grep -q 'index.lock' "$PULL_OUT"; then
     if heal_index_lock; then
       log "pull hit stale index.lock — retrying once after cleanup"
-      if git pull --no-rebase origin "$BRANCH" > "$PULL_OUT" 2>&1; then
+      if git_with_timeout "$PULL_TIMEOUT" pull --no-rebase origin "$BRANCH" > "$PULL_OUT" 2>&1; then
         rm -f "$PULL_OUT"
       else
         cat "$PULL_OUT" >> "$LOG"
@@ -1350,7 +1733,7 @@ if ! git pull --no-rebase origin "$BRANCH" > "$PULL_OUT" 2>&1; then
   if [ -f "$PULL_OUT" ] && grep -q 'HEAD.lock' "$PULL_OUT"; then
     if heal_head_lock; then
       log "pull hit stale HEAD.lock — retrying once after cleanup"
-      if git pull --no-rebase origin "$BRANCH" > "$PULL_OUT" 2>&1; then
+      if git_with_timeout "$PULL_TIMEOUT" pull --no-rebase origin "$BRANCH" > "$PULL_OUT" 2>&1; then
         rm -f "$PULL_OUT"
       else
         cat "$PULL_OUT" >> "$LOG"
@@ -1370,8 +1753,11 @@ if ! git pull --no-rebase origin "$BRANCH" > "$PULL_OUT" 2>&1; then
   # origin and reverted a deploy-script ff twice (2026-10-12). Stash ONLY the paths git names
   # (never the whole tree — in-flight source edits elsewhere stay put, per the #886 defer) and
   # retry once; the normal restore_stash below pops them back after the merge.
-  if [ -f "$PULL_OUT" ] && grep -q 'would be overwritten by merge' "$PULL_OUT" && [ -z "${STASH_SHA:-}" ]; then
-    _raced=$(awk '/would be overwritten by merge/{f=1;next} /^Please commit|^Aborting/{f=0} f && /^[[:space:]]/{gsub(/^[[:space:]]+/,""); print}' "$PULL_OUT")
+  # git words the same refusal two ways: the "would be overwritten" list, or one
+  # "Entry '<path>' not uptodate. Cannot merge." line per path (14445, 2026-11-09).
+  if [ -f "$PULL_OUT" ] && grep -qE 'would be overwritten by merge|not uptodate\. Cannot merge' "$PULL_OUT" && [ -z "${STASH_SHA:-}" ]; then
+    _raced=$( { awk '/would be overwritten by merge/{f=1;next} /^Please commit|^Aborting/{f=0} f && /^[[:space:]]/{gsub(/^[[:space:]]+/,""); print}' "$PULL_OUT"
+                sed -n "s/^error: Entry '\(.*\)' not uptodate\. Cannot merge\.\$/\1/p" "$PULL_OUT"; } | sort -u)
     if [ -n "$_raced" ]; then
       STASH_MSG="auto-sync race stash $TIMESTAMP"
       # shellcheck disable=SC2086  # one path per line, none contain spaces (repo convention)
@@ -1379,7 +1765,7 @@ if ! git pull --no-rebase origin "$BRANCH" > "$PULL_OUT" 2>&1; then
         STASH_REF=$(git stash list --format='%gd %gs' 2>/dev/null | awk -v m="$STASH_MSG" 'index($0, m){print $1; exit}')
         STASH_SHA=$(git rev-parse "$STASH_REF" 2>/dev/null)
         log "pull blocked by a tree write that raced the commit ($(printf '%s' "$_raced" | tr '\n' ' ')) — stashed those path(s) only, retrying once"
-        if git pull --no-rebase origin "$BRANCH" > "$PULL_OUT" 2>&1; then
+        if git_with_timeout "$PULL_TIMEOUT" pull --no-rebase origin "$BRANCH" > "$PULL_OUT" 2>&1; then
           rm -f "$PULL_OUT"
         else
           cat "$PULL_OUT" >> "$LOG"
@@ -1390,6 +1776,17 @@ if ! git pull --no-rebase origin "$BRANCH" > "$PULL_OUT" 2>&1; then
   if [ -f "$PULL_OUT" ] && [ -s "$PULL_OUT" ]; then
     if grep -qiE 'could not resolve host|could not read from remote|unable to access|connection (refused|timed out)|operation timed out|network is (unreachable|down)|temporary failure in name resolution' "$PULL_OUT"; then
       log "remote unreachable (offline) — skipping this cycle, will retry next tick"
+      restore_stash || true
+      rm -f "$PULL_OUT"
+      exit 0
+    fi
+    # A ref-lock collision with a concurrent fetch/push in this clone (the unwedge, a session's
+    # `git fetch`) is transient, not a conflict: no merge started, so it used to fall through to
+    # the Tier-3 branch, exit 1 as "unresolved conflict" and count toward the page (dependency
+    # audit 2026-10-08 finding 5, #8195). Only when no merge is in progress.
+    if ! git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1 \
+       && grep -qiE "cannot lock ref|unable to create '[^']*\.lock'|unable to update local ref" "$PULL_OUT"; then
+      log "pull lost a ref-lock race with a concurrent git process — skipping this cycle, will retry next tick"
       restore_stash || true
       rm -f "$PULL_OUT"
       exit 0
@@ -1475,13 +1872,25 @@ rm -f "$PULL_OUT"
 # fleet-health reporting code and the next reset rolled it straight back off), and it was silent.
 # A guard that resets the tree must measure the thing it claims to measure: SOURCE_EXCLUDES is the
 # repo's canonical state-vs-source split (scripts/lib/source-pathspec.sh), already sourced above.
+# ATTRIBUTED deletions do not count (#8060). A path some non-merge commit in the pulled range
+# deleted on purpose is a decision, not a clobber: the same attribution the #1605 drop audit below
+# uses (`git log --no-merges --diff-filter=D`). Counting it anyway is what made a deliberate
+# 93-file cleanup reset every node on every tick on 2026-08-06. A merge that deletes files with no
+# such commit behind them (the 2026-06-09 shape) is still counted in full.
 MERGE_DELETED=$(git diff --diff-filter=D --name-only "$PRE_PULL_HEAD" HEAD -- \
   '*.ts' '*.tsx' '*.js' '*.jsx' '*.mjs' '*.cjs' '*.py' '*.sh' '*.css' '*.html' '*.json' \
   "${SOURCE_EXCLUDES[@]}" 2>/dev/null)
+if [ -n "$MERGE_DELETED" ]; then
+  _attributed_del=$(git log --no-merges --diff-filter=D --name-only --format= "$PRE_PULL_HEAD..HEAD" 2>/dev/null | grep .)
+  if [ -n "$_attributed_del" ]; then
+    MERGE_DELETED=$(printf '%s\n' "$MERGE_DELETED" | grep -vxF -f <(printf '%s\n' "$_attributed_del"))
+  fi
+fi
 MERGE_DELETED_COUNT=$(printf '%s\n' "$MERGE_DELETED" | grep -c .)
 if [ "$MERGE_DELETED_COUNT" -gt "$DELETE_LIMIT" ]; then
-  log "REFUSING push: incoming pull-merge deleted $MERGE_DELETED_COUNT source files (> $DELETE_LIMIT) — suspected cross-session clobber (T-SYNC-11). Resetting to pre-pull $PRE_PULL_HEAD; manual review needed."
+  log "REFUSING push: incoming pull-merge deleted $MERGE_DELETED_COUNT source files (> $DELETE_LIMIT) with no non-merge delete commit behind them — suspected cross-session clobber (T-SYNC-11). Resetting to pre-pull $PRE_PULL_HEAD; manual review needed."
   printf '%s\n' "$MERGE_DELETED" >> "$LOG"
+  snapshot_before_reset tsync11
   git reset --hard "$PRE_PULL_HEAD" >> "$LOG" 2>&1 || true
   # #4861: this refuse-path exits before the restore_stash below, so pop THIS tick's stash now
   # or the operator's pre-pull uncommitted edits are stranded. The reset put the tree back at
@@ -1521,8 +1930,8 @@ if [ "$(git rev-parse HEAD)" != "$PRE_PULL_HEAD" ] && command -v audit_silent_dr
     # #4861 finding 6: on the ONE designated heal-forward node, AUTO-heal a PUBLISHED drop rather
     # than refuse forever — restore the dropped paths on top of the published merge (HEAD) and let
     # the push carry the fix fleet-wide. Any OTHER node, an UNPUBLISHED drop (a reset genuinely
-    # clears that — re-minting it as a heal would be wrong), or a heal that restored nothing falls
-    # through to the unchanged refuse+reset+page path.
+    # clears that — re-minting it as a heal would be wrong), or a heal with ANY unhealable record
+    # (all-or-nothing since #8060, never a partial push) falls through to the refuse+reset+page path.
     if [ "$_drop_published" = true ] && is_heal_forward_node \
        && heal_forward_drops "$PRE_PULL_HEAD" "$OFFENDING_MERGE" "$SILENT_DROPS"; then
       log "HEAL-FORWARD (#1605/#4861): auto-healed $SILENT_N published silently-dropped path(s) on top of ${OFFENDING_MERGE:0:8}; pushing the fix (this is the designated heal-forward node)."
@@ -1534,9 +1943,25 @@ if [ "$(git rev-parse HEAD)" != "$PRE_PULL_HEAD" ] && command -v audit_silent_dr
         alert_discord "🟠 git-sync HEAL-FORWARD on $(hostname -s) (#1605/#4861): restored $SILENT_N silently-dropped path(s) on top of published merge ${OFFENDING_MERGE:0:8}, pushing the fix. Paths: $(printf '%s' "$SILENT_DROPS" | tr '\n' ' ')"
       fi
       # fall through to restore_stash + push below — deliberately NOT reset/exit.
+    elif [ "$_drop_published" = true ] && _drop_refusals=$(drop_refusal_count "$OFFENDING_MERGE") \
+         && [ "$_drop_refusals" -ge "$DROP_ACCEPT_TICKS" ]; then
+      # #8060 step 4: a PUBLISHED drop nothing here can heal (non-designated node still waiting, or
+      # the designated node's heal was unhealable) used to be refused on every tick forever. A reset
+      # cannot clear it — origin has it — so each refusal only stops THIS node receiving main: one
+      # task-revision regression stranded a node for 29 hours that way. After DROP_ACCEPT_TICKS
+      # refusals of the SAME merge, accept the published tree and page once that the loss is on main
+      # and needs a human restore. The loss is not made worse by accepting (it is already the fleet's
+      # main); refusing longer only turns one peer's bad push into a propagation outage.
+      log "ACCEPTING published silent drop at ${OFFENDING_MERGE:0:8} after $_drop_refusals refusals (#8060) — the loss is already on origin/$BRANCH and could not be healed here; receiving main again. Records:"
+      printf '%s\n' "$SILENT_DROPS" >> "$LOG"
+      rm -f "$DROP_MARKER.ticks"
+      printf 'accepted:%s\n' "$OFFENDING_MERGE" > "$DROP_MARKER"
+      alert_discord "🔴 git-sync ACCEPTED an unhealable PUBLISHED silent drop on $(hostname -s) after $_drop_refusals refused ticks (#1605/#8060): merge ${OFFENDING_MERGE:0:8} lost $SILENT_N record(s) on main; this node is receiving main again, a human must restore them. Records: $(printf '%s' "$SILENT_DROPS" | tr '\n\t' '  ')"
+      # fall through to restore_stash + push below — deliberately NOT reset/exit.
     else
       log "REFUSING push: incoming merge SILENTLY dropped $SILENT_N tracked path(s) with no explicit delete commit (delete-vs-unmodified / resolver artifact, #1605). Resetting to pre-pull $PRE_PULL_HEAD; $DROP_FIX."
       printf '%s\n' "$SILENT_DROPS" >> "$LOG"
+      snapshot_before_reset silent-drop
       git reset --hard "$PRE_PULL_HEAD" >> "$LOG" 2>&1 || true
       # #4861: pop THIS tick's stash before the exit-1 below (same reason as T-SYNC-11) — the
       # reset returned the tree to the stash's PRE_PULL_HEAD base, so the pop applies cleanly.
@@ -1618,8 +2043,14 @@ fi
 # the main state push below. Skipped only if there is no source to snapshot.
 if [ "${OPENCLAW_SOURCE_SNAPSHOT:-1}" = "1" ]; then
   _src_idx="$LOCK_DIR/source-sync.idx.$$"
+  # #8935: audits + lane output stay out of the auto-published snapshot by default (they keep
+  # HEAD's version in the scratch index). Kill-switch: OPENCLAW_SNAPSHOT_SENSITIVE_EXCLUDE=0.
+  _snap_specs=( "${SOURCE_EXCLUDES[@]}" )
+  if [ "${OPENCLAW_SNAPSHOT_SENSITIVE_EXCLUDE:-1}" = "1" ] && [ "${#SNAPSHOT_EXCLUDES[@]}" -gt 0 ] 2>/dev/null; then
+    _snap_specs=( "${SNAPSHOT_EXCLUDES[@]}" )
+  fi
   if GIT_INDEX_FILE="$_src_idx" git read-tree HEAD 2>>"$LOG" \
-     && GIT_INDEX_FILE="$_src_idx" git add -A -- "${SOURCE_EXCLUDES[@]}" 2>>"$LOG"; then
+     && GIT_INDEX_FILE="$_src_idx" git add -A -- "${_snap_specs[@]}" 2>>"$LOG"; then
     _src_tree=$(GIT_INDEX_FILE="$_src_idx" git write-tree 2>>"$LOG" || true)
     if [ -n "$_src_tree" ]; then
       _autosync_parent=$(git rev-parse --verify "refs/heads/$AUTOSYNC_BRANCH" 2>/dev/null || git rev-parse HEAD)
@@ -1700,12 +2131,24 @@ if [ "${OPENCLAW_SYNC_PREPUSH_GATE:-1}" = "1" ]; then
           log "memory-limits auto-heal: nothing retirable (likely an over-60-line file --apply can't trim) — leaving it to page"
         fi
       fi
+      # Gate-heal (every other RED class): deps drift fixed at once; after a 30-min grace the local
+      # 235B agent fixes it in a worktree with this gate as its verify, landing only a guarded diff;
+      # spent → one governed task, never a page (the owner 2026-10-27, after a ~3h silent RED on
+      # 2026-10-23). Detached: the heal can take an hour and must never hold this tick or its lock.
+      # Its own flock keeps one heal at a time. Kill: OPENCLAW_SYNC_GATEHEAL=0.
+      if [ "${OPENCLAW_SYNC_GATEHEAL:-1}" = "1" ] && [ -f "$REPO/scripts/push_gate_heal.py" ]; then
+        cp "$_gate_out" "$LOCK_DIR/git-sync.gateout.heal" 2>/dev/null \
+          && GATEHEAL_LOCK_DIR="$LOCK_DIR" GATEHEAL_LOG="$LOG" METIS_HOME="$REPO" \
+             "$PYBIN" "$REPO/scripts/push_gate_heal.py" --detach --gateout "$LOCK_DIR/git-sync.gateout.heal" \
+               >/dev/null 2>&1 </dev/null
+      fi
     fi
     # No inline on_fail_edge here: the EXIT trap fires it for exit 1 (audit 2026-10-01 findings
     # 7 / 16 — the inline call double-counted every RED tick, so the "page after 3" grace was 2).
     exit 1
   fi
   rm -f "$MEMHEAL_MARKER" 2>/dev/null || true   # clean gate → incident over, re-arm future heals
+  rm -f "$LOCK_DIR/git-sync.gateheal.json" 2>/dev/null || true   # gate-heal: fresh budget next incident
 fi
 
 # The fleet git-health self-report (#3505) used to sit HERE, before the push. It now runs from the
@@ -1713,8 +2156,77 @@ fi
 # paths above — the stranded states it exists to expose. Do not re-add an inline call: a node that
 # reports only on healthy ticks is a node whose silence is indistinguishable from health.
 
+# --- #18320 in-run push-race retry -------------------------------------------------
+# A push loses a benign race when a peer pushes between our pull and our push. The gate runs
+# minutes in that window, so this happened ~12x in 34h on <<MACHINE_1_ID>> (2026-11-30/12-01), and each loss
+# cost a full StartInterval: two in a row held 26 commits off main for over an hour. Retry here,
+# but only when it is provably as safe as the next tick's pull would be:
+#   - the incoming merge is clean in memory and touches no dirty/untracked path (nostash_pull_safe,
+#     the same proof the no-stash pull uses), so no stash and no reset is ever needed;
+#   - it deletes no tracked file that an incoming non-merge commit did not delete (the T-SYNC-11 /
+#     #1605 classes, checked BEFORE merging, so a refusal leaves HEAD untouched);
+#   - incoming changes outside state paths (ledgers, task state, projections) re-run the gate;
+#     a RED gate leaves the merge local and the next tick gates and pages as usual.
+# Any doubt returns 1 with the original race output in PUSH_OUT, i.e. exactly the old
+# "benign race, retry next tick" path. Retries: OPENCLAW_SYNC_RACE_RETRIES (default 2, 0 = off).
+RACE_STATE_RE='^(docs/process/state/|workspace/state/|workspace/memory/|docs/process/(task-queue|live-status|projects|project-live-status)\.md$)|\.jsonl$'
+RACE_RE='\((fetch first|non-fast-forward)\)|tip of your current branch is behind'
+race_retry_push() {
+  local _try=0 _max="${OPENCLAW_SYNC_RACE_RETRIES:-2}" _saved="$PUSH_OUT.race" _pre _tree _del _attr _incoming _nonstate
+  while :; do
+    push_with_timeout push origin "$BRANCH" && {
+      [ "$_try" -gt 0 ] && log "race retry pushed on in-run attempt $_try ($(git rev-parse --short HEAD))"
+      return 0; }
+    [ -s "$PUSH_OUT" ] && grep -qiE "$RACE_RE" "$PUSH_OUT" || return 1
+    cp "$PUSH_OUT" "$_saved" 2>/dev/null || return 1
+    if [ "$_try" -ge "$_max" ]; then
+      [ "$_max" -gt 0 ] && log "race retry: still losing after $_try in-run attempt(s) — leaving it to next tick"
+      return 1
+    fi
+    _try=$((_try + 1))
+    if ! push_with_timeout fetch origin "$BRANCH"; then
+      log "race retry: fetch failed — leaving it to next tick"; cp "$_saved" "$PUSH_OUT"; return 1
+    fi
+    if ! nostash_pull_safe; then
+      log "race retry: incoming commits conflict or touch locally edited paths — leaving it to next tick"
+      cp "$_saved" "$PUSH_OUT"; return 1
+    fi
+    _pre=$(git rev-parse HEAD)
+    _tree=$(git merge-tree --write-tree HEAD "origin/$BRANCH" 2>/dev/null | head -1)
+    _del=$(git diff --diff-filter=D --name-only HEAD "$_tree" 2>/dev/null | sort -u)
+    _attr=$(git log --no-merges --diff-filter=D --name-only --format= "HEAD..origin/$BRANCH" 2>/dev/null | grep . | sort -u)
+    if [ -n "$_del" ] && [ -n "$(comm -23 <(printf '%s\n' "$_del") <(printf '%s\n' "$_attr") | grep .)" ]; then
+      log "race retry: incoming merge would drop path(s) no incoming commit deleted — leaving it to the full pull guards next tick"
+      cp "$_saved" "$PUSH_OUT"; return 1
+    fi
+    _incoming=$(git diff --name-only HEAD "$_tree" 2>/dev/null)
+    if ! git merge --no-edit "origin/$BRANCH" >> "$LOG" 2>&1; then
+      git merge --abort >> "$LOG" 2>&1 || true
+      log "race retry: merge failed after a clean in-memory check — aborted, leaving it to next tick"
+      cp "$_saved" "$PUSH_OUT"; return 1
+    fi
+    if printf '%s\n' "$_incoming" | grep -qx 'docs/process/state/tasks.json' && [ -f "$REPO/scripts/render-tier1-state.py" ]; then
+      local _proj=(docs/process/task-queue.md docs/process/live-status.md docs/process/projects.md workspace/state/OPEN_TASKS.md)
+      "$PYBIN" "$REPO/scripts/render-tier1-state.py" write >> "$LOG" 2>&1 || true
+      if [ -n "$(git status --porcelain -- "${_proj[@]}")" ]; then
+        git commit -m "[auto-sync] re-render projections after race-retry merge $TIMESTAMP" -- "${_proj[@]}" >> "$LOG" 2>&1 || true
+      fi
+    fi
+    _nonstate=$(printf '%s\n' "$_incoming" | grep . | grep -cvE "$RACE_STATE_RE")
+    if [ "${_nonstate:-0}" -gt 0 ] && [ "${OPENCLAW_SYNC_PREPUSH_GATE:-1}" = "1" ]; then
+      log "race retry $_try: merged ${_pre:0:8}+origin; $_nonstate incoming non-state file(s) — re-gating the merged tree"
+      if ! run_prepush_gate; then
+        log "race retry: gate RED on the merged tree — not pushing; next tick re-gates (and pages if it stays RED)"
+        cp "$_saved" "$PUSH_OUT"; return 1
+      fi
+    else
+      log "race retry $_try: merged ${_pre:0:8}+origin (state-only incoming) — pushing again"
+    fi
+  done
+}
+
 # --- push ---------------------------------------------------------------------
-if push_with_timeout push origin "$BRANCH"; then
+if race_retry_push; then
   log "sync complete ($(git rev-parse --short HEAD))"
   rm -f "${FAIL_MARKER%.failing}.failcount"   # clean sync → reset the self-heal-grace counter
   if [ -f "$FAIL_MARKER" ]; then          # we were failing; this clean sync is the recovery edge
@@ -1726,7 +2238,10 @@ if push_with_timeout push origin "$BRANCH"; then
   # will run on the same tick that set the marker and the dedup above will silently stop working —
   # so that exit code is asserted in the #3685 scenario rather than left as an assumption.
   rm -f "$STRAND_MARKER" 2>/dev/null || true
-  if [ -f "$DROP_MARKER" ]; then          # the silent-drop block cleared; say so explicitly
+  rm -f "$DROP_MARKER.ticks" 2>/dev/null || true
+  if grep -q '^accepted:' "$DROP_MARKER" 2>/dev/null; then
+    rm -f "$DROP_MARKER"                  # an ACCEPTED drop is still on main, not cleared — no green page
+  elif [ -f "$DROP_MARKER" ]; then        # the silent-drop block cleared; say so explicitly
     rm -f "$DROP_MARKER"
     alert_discord "🟢 git-sync silent-drop block CLEARED on $(hostname -s) (#1605) — syncing again at $(git rev-parse --short HEAD)"
   fi

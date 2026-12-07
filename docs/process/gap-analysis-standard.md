@@ -1,3 +1,15 @@
+---
+title: 'Gap-Analysis Standard: Forward-Looking Process'
+type: process
+tags: [process, protocol, research]
+related:
+- docs/plans/PLAN-full-os-forward-gap-analysis.md
+- docs/process/goals.md
+code:
+- ClaudeCode/skills/gap-analysis/SKILL.md
+- workspace/memory/working-context.md
+- scripts/system-audit.sh
+---
 # Gap-Analysis Standard: Forward-Looking Process
 
 Status: active
@@ -36,7 +48,7 @@ block (fixed-inline vs. minted). Generated/assisted by `scripts/system-audit.sh`
 **T2: Strategic gap analysis.** Canonical section order:
 `North Star → Current State (with task counts) → Gaps (A…N: symptom / target) → phased Roadmap
 (Phase 1…N with milestones + task candidates) → Project/Milestone structure → Next Moves
-(immediate / autonomous / needs-Ant) → Decision Summary`.
+(immediate / autonomous / needs-the owner) → Decision Summary`.
 
 **T3: Portfolio review.** `Direction (maturity arc / working-model evolution / capability bets)
 → Coverage map (anti-collision) → portfolio evidence grouped by goal → decision table → decision
@@ -58,7 +70,7 @@ Rank every gap by three axes (from the gap-analysis skill):
 - **Leverage**: does closing it unblock other work, or is it a leaf?
 - **Agent-executability**: can an agent run it now, or is it human-gated (decision/money/auth)?
 
-Decision-type gaps (Ant must choose) are always surfaced even though they aren't agent-runnable.
+Decision-type gaps (the owner must choose) are always surfaced even though they aren't agent-runnable.
 
 **Evidence over vibes:** claims about flow ("the board is stale", "we mint faster than we drain")
 must be computed from state, not asserted. Where the schema can't answer (e.g. no `createdAt`),
@@ -73,13 +85,17 @@ Never auto-mint from a strategic/portfolio run: bulk minting crosses the confirm
    half a process. Review the open board for tasks that are shipped-but-open, obsolete, or carry
    stale/broken metadata, and present a **prune-candidates table** alongside the mint table.
    **"Zero mints + N prunes" is a fully valid analysis outcome.**
+   **Code leanness rows (#8768):** when a `workspace/state/audits/leanness-sweep-<date>.md` from the
+   last 35 days exists, its `shrink`/`merge`/`delete` verdicts join the same table as code-prune
+   candidates (the monthly `ant.leanness-sweep` job writes it; `keep` and `UNAVAILABLE` rows are
+   skipped). An approved code prune mints a task; the sweep itself never deletes anything.
 3. Ask **one** approval question covering both: *mint all / a subset / none, and approve/deny the prunes*.
 4. On approval, per gap: `agent-work.py alloc-id` → `update-tier1-state.py create-task` with
    `origin=collab` and `originRef="gap-analysis <date> <source>"` → `render-tier1-state.py write`.
    Prunes go through the governed close path with a `pruned: gap-analysis <date>` note.
 5. Flip any `- [ ]` declared-gap lines in source docs to `- [#NNN]` (present the diff, don't silently rewrite).
 
-A **scheduled/autonomous** run that mints without Ant present tags those tasks `origin=system`.
+A **scheduled/autonomous** run that mints without the owner present tags those tasks `origin=system`.
 
 **Queue-health gate:** before proposing mints, check flow, if the queue is deep and drain is the
 constraint (many queued, little in-progress movement), the right output is *fewer* mints, more
@@ -100,7 +116,7 @@ tasks and contradictory roadmaps:
    `origin=collab`.
 4. **One reconciler.** The session that surfaces the overlap drives the merge and posts the merged
    table for the single approval. The other run's candidates are folded in by reference.
-5. **Conflicting roadmaps → escalate to Ant**, don't silently pick one.
+5. **Conflicting roadmaps → escalate to the owner**, don't silently pick one.
 
 ## 6. Files & naming
 

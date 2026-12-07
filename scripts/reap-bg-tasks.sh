@@ -92,20 +92,20 @@ while IFS= read -r line; do
             h=$(echo "$rest" | cut -d: -f1)
             m=$(echo "$rest" | cut -d: -f2)
             s=$(echo "$rest" | cut -d: -f3)
-            elapsed_secs=$(( days*86400 + h*3600 + m*60 + s ))
+            elapsed_secs=$(( 10#$days*86400 + 10#$h*3600 + 10#$m*60 + 10#$s ))
             ;;
         *:*:*)
             # hh:mm:ss
             h=$(echo "$etime" | cut -d: -f1)
             m=$(echo "$etime" | cut -d: -f2)
             s=$(echo "$etime" | cut -d: -f3)
-            elapsed_secs=$(( h*3600 + m*60 + s ))
+            elapsed_secs=$(( 10#$h*3600 + 10#$m*60 + 10#$s ))
             ;;
         *:*)
             # mm:ss
             m=$(echo "$etime" | cut -d: -f1)
             s=$(echo "$etime" | cut -d: -f2)
-            elapsed_secs=$(( m*60 + s ))
+            elapsed_secs=$(( 10#$m*60 + 10#$s ))
             ;;
     esac
 
@@ -145,25 +145,19 @@ while IFS= read -r marker; do
     fi
 done < <(find /private/tmp -maxdepth 1 -name "claude-session-*.init" 2>/dev/null)
 
-# ── Pass 3: reap detached, long-idle claude-<N> tmux sessions ─────────────────
-# The 5-hour rate-limit pool is SHARED across every live Claude session on this
-# machine. A pileup of persistent `claude-tmux.sh` sessions (claude-1..N) that
-# nobody is using and that have sat idle for hours is both window-burn risk (if
-# anything re-invokes them) and the "managing all these terminal sessions is
-# exhausting" clutter. Reversible: the transcript persists on disk and the
-# session resumes via `claude --resume`, so reaping only costs a reconnect.
-#
-# Conservative by design so an operator who stepped away is NEVER killed out from
-# under (Ant 2026-08-03 — the "<<MACHINE_2_ID>> keeps killing my terminal sessions" bug):
+# ── Pass 3: close claude-* tmux sessions whose Claude session has ENDED ───────
+# Only a session that was ended (/end, /close, or the graceful-end marker, per
+# scripts/claude_session_state.py) is closed here. A session that was never ended is
+# NEVER closed, however long it has sat idle: parked sessions wait on the owner's answer
+# for days, and a phone connection does not count as tmux "attached".
+# Why (2026-11-08): the old rule (detached + idle 48h) ran inside every /end and
+# close-integrity-check, and closed 16 parked sessions on 2026-11-06 07:54 and 8 more
+# on 2026-11-08 14:03, all on open questions. Same rule as <<MACHINE_1_ID>>-session-reaper.py
+# (the owner 2026-09-27: un-ended work is never auto-reaped).
 #   • ATTACHED session                                       → NEVER reap
-#     (if a client is attached it is not abandoned; a dead-ttyd false-attached case
-#      is rare and far less costly than nuking a session someone is mid-thought in)
 #   • pinned session (tmux user-option `@keep` == 1)         → NEVER reap
-#     (pin one with:  tmux set-option -t <sess> @keep 1)
-#   • DETACHED (no client) + idle > REAP_HOURS (48h)         → reap
-#     (48h means a session survives a normal away-for-the-workday/overnight; only a
-#      genuinely abandoned detached session — two days untouched — is cleaned up.
-#      Reversible: the transcript persists and resumes via `claude --resume`.)
+#   • not ended (claude_session_state.py ended-tmux != 0)    → NEVER reap
+#   • ended + detached + idle > REAP_HOURS                   → reap
 REAP_HOURS="${REAP_HOURS:-48}"
 tmux_sessions_reaped=0
 if command -v tmux >/dev/null 2>&1; then
@@ -173,18 +167,19 @@ if command -v tmux >/dev/null 2>&1; then
     while IFS='|' read -r sname sact sattached skeep; do
         [[ "$sname" == claude-* ]] || continue
         # NEVER reap a session that is attached (someone's in it / mid-thought) or
-        # explicitly pinned with `@keep 1`. Only genuinely-abandoned detached sessions
-        # past the 48h bar are cleaned up.
+        # explicitly pinned with `@keep 1`. Only ENDED detached sessions past the bar
+        # are closed; the ended check below is the load-bearing one.
         [[ "${sattached:-0}" -ne 0 ]] && continue
         [[ "${skeep:-0}" == "1" ]] && continue
         idle_secs=$(( now_ts - sact ))
         [[ $idle_secs -ge $reap_detached_secs ]] || continue
+        python3 "$(dirname "$0")/claude_session_state.py" ended-tmux "$sname" >/dev/null 2>&1 || continue
         idle_h=$(( idle_secs / 3600 ))
         if [[ $DRY_RUN -eq 1 ]]; then
-            log "DRY RUN — would reap tmux $sname (detached, idle ${idle_h}h)"
+            log "DRY RUN — would reap tmux $sname (ended, detached, idle ${idle_h}h)"
         else
             tmux kill-session -t "$sname" 2>/dev/null \
-                && { log "reaped tmux $sname (detached, idle ${idle_h}h)"; tmux_sessions_reaped=$((tmux_sessions_reaped + 1)); } \
+                && { log "reaped tmux $sname (ended, detached, idle ${idle_h}h)"; tmux_sessions_reaped=$((tmux_sessions_reaped + 1)); } \
                 || log "WARN: could not reap tmux $sname"
         fi
     done < <(tmux list-sessions -F "#{session_name}|#{session_activity}|#{session_attached}|#{@keep}" 2>/dev/null)

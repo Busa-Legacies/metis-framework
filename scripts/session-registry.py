@@ -124,6 +124,22 @@ def get_metrics_sessions() -> dict[str, dict]:
     return sessions
 
 
+# Per-file metadata memo keyed by (size, mtime): a long-lived caller (the dashboard's usage
+# snapshot, every ~45s) re-parses only transcripts that changed instead of all ~2k (1.8 GB),
+# which kept the dashboard's CPU pinned and every request waiting. A one-shot CLI run is unaffected.
+_JSONL_META_CACHE: dict[str, tuple[tuple[int, float], dict]] = {}
+
+
+def _iter_lines(path: Path):
+    """Yield a transcript's lines without holding the whole file. A whole-file read of ~2k
+    transcripts (up to ~300 MB each) peaked the dashboard usage worker near 6 GB (#15610)."""
+    try:
+        with open(path, errors="replace") as fh:
+            yield from fh
+    except OSError:
+        return
+
+
 def get_jsonl_sessions() -> dict[str, dict]:
     """Scan all JSONL transcripts, return session metadata keyed by session_id."""
     sessions: dict[str, dict] = {}
@@ -135,6 +151,15 @@ def get_jsonl_sessions() -> dict[str, dict]:
             continue
         for f in proj_dir.glob("*.jsonl"):
             sid = f.stem
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            key = (st.st_size, st.st_mtime)
+            hit = _JSONL_META_CACHE.get(str(f))
+            if hit and hit[0] == key:
+                sessions[sid] = dict(hit[1])
+                continue
             cwd = ""
             last_ts = ""
             last_human_ts = ""
@@ -142,7 +167,7 @@ def get_jsonl_sessions() -> dict[str, dict]:
             first_ts = ""
             slug = ""
             try:
-                lines = f.read_text(errors="replace").splitlines()
+                lines = _iter_lines(f)
             except Exception:
                 continue
             for line in lines:
@@ -181,6 +206,7 @@ def get_jsonl_sessions() -> dict[str, dict]:
                 "last_tool_ts": last_tool_ts,
                 "jsonl_path": str(f),
             }
+            _JSONL_META_CACHE[str(f)] = (key, dict(sessions[sid]))
     return sessions
 
 
@@ -394,6 +420,7 @@ def build_registry() -> dict:
         m = entry.get("metrics", {})
         entry["rate_5h_pct"] = int(m.get("RATE_5H_PCT", 0) or 0)
         entry["rate_7d_pct"] = int(m.get("RATE_7D_PCT", 0) or 0)
+        entry["account"] = m.get("ACCOUNT") or "unknown"  # which seat these rates belong to (12480)
         entry["ctx_pct"] = int(m.get("CTX_PCT", 0) or 0)
         entry.pop("metrics", None)
         result.append(entry)

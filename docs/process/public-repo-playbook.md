@@ -1,3 +1,10 @@
+---
+title: Public Repo Carveout Playbook
+type: process
+tags: [process, git, learning, runbook, public-repo]
+related: []
+code: []
+---
 # Public Repo Carveout Playbook
 
 How to carve a publishable project out of Metis OS.

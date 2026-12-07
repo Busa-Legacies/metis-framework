@@ -29,12 +29,12 @@ GROUPS = [
         "files": ["CLAUDE.md", "ClaudeCode/CLAUDE.md"],
         "rules_dir": ".claude/rules",  # count only UNSCOPED *.md (no `paths:`)
         # 19_000 -> 19_400 (2026-08-18): the craft-delegation routing doctrine (executors carry
-        # Ant's calibrated stances; craft → fork or injected lane, never bare general-purpose) is
-        # justified always-on content — it's a standing routing rule Ant directed this session and
+        # the owner's calibrated stances; craft → fork or injected lane, never bare general-purpose) is
+        # justified always-on content — it's a standing routing rule the owner directed this session and
         # the detail already lives in [[feedback_executor_stance_injection]]. Line trimmed to its
         # terse operative form + pointer; a modest deliberate bump covers the residual, per this
         # file's header (bump-with-justification is the sanctioned remedy for earned always-on content).
-        # 19_400 -> 20_400 (2026-08-19): the review-surface rule Ant directed (review deliverables are
+        # 19_400 -> 20_400 (2026-08-19): the review-surface rule the owner directed (review deliverables are
         # Metis artifacts, NEVER claude.ai — machine-level + metis-os) is mandatory always-on content;
         # both entries trimmed to terse operative form + a [[feedback_open_review_artifacts_in_browser]]
         # pointer holding the full mechanics. NOTE: two bumps in two days — the always-on surface is
@@ -49,7 +49,13 @@ GROUPS = [
     {
         "name": "gateway/jay (workspace)",
         "files": ["workspace/AGENTS.md"],
-        "ceiling": 3_500,
+        # 3_500 -> 6_600 (2026-11-09): the file sat over budget since the 2026-10-23 Discord
+        # routing tables (read-only lookup + handoff matrix) and the 2026-11 shared-checkout and
+        # monitor-page red lines. Those are earned always-on content: <<MACHINE_1_ID>> runs in Discord with no
+        # exec beyond the lookup script, so it cannot load an on-demand doc mid-chat. The OpenClaw
+        # template filler (First Run, Make It Yours, Related links, the migrated TOOLS.md example
+        # block) was cut first (7.6k -> 6.3k); the bump covers only the residual plus small headroom.
+        "ceiling": 6_600,
     },
     {
         "name": "shared identity (checklist-read)",

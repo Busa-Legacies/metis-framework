@@ -10,3 +10,9 @@ Numbered, immutable records of *why* the system works the way it does: the ratio
 | [DR-0002](DR-0002-decision-record-standard.md) | Accepted | Adopt a Decision Record standard for system milestones |
 | [DR-0003](DR-0003-claude-session-model.md) | Accepted | Claude session model: per-window persistence, not a single shared session |
 | [DR-0004](DR-0004-audited-correct-state-escape-hatch-for-the-forward-only-task-dag.md) | Accepted | Audited correct-state escape hatch for the forward-only task DAG |
+| [DR-0005](DR-0005-fsl-1.1-license-for-public-metis-releases.md) | Accepted (the owner, 2026-06-12) | FSL-1.1 license for public Metis releases |
+| [DR-0006](DR-0006-lower-autocompact-window-for-cache-read-cost.md) | Accepted | Lower autoCompactWindow 400000 → 250000 for cache-read cost |
+| [DR-0007](DR-0007-studio-review-room-in-build-metis-review-layer-replaces-previews-for-ui-builds.md) | Accepted | Studio review room: in-build Metis review layer replaces Previews for UI builds |
+| [DR-0008](DR-0008-metisterm-preview-pane-tiers-and-strip-feedback.md) | Accepted | MetisTerm preview pane tiers and strip feedback |
+| [DR-0009](DR-0009-review-pane-edits-write-straight-to-source.md) | Accepted | Review pane edits write straight to source |
+| [DR-0010](DR-0010-interactive-review-player-is-one-metis-command-room-that-metisterm-hosts-with-a-metis-ranked-queue.md) | Accepted | Interactive review player is one metis-command room that MetisTerm hosts, with a Metis-ranked queue |

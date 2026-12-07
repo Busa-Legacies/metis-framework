@@ -63,8 +63,15 @@ def dump_json(path: Path, data):
     # rename, so a reader (or a mid-write kill) sees either the complete old file
     # or the complete new one — never a torn tasks.json. The same-dir tmp
     # guarantees the rename stays on one filesystem.
+    #
+    # Never land an empty or short board (#14320): 2026-11-09 the board was found at 0 bytes and
+    # every governed update failed until it was restored by hand. The temp file's on-disk size
+    # must equal the serialized payload before the rename, and tasks.json must hold a tasks list.
     import tempfile
+    if path.name == "tasks.json" and not (isinstance(data, dict) and isinstance(data.get("tasks"), list)):
+        raise ValueError(f"refusing to write {path}: payload has no 'tasks' list (#14320)")
     payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    expected = len(payload.encode("utf-8"))
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
     try:
@@ -72,6 +79,9 @@ def dump_json(path: Path, data):
             f.write(payload)
             f.flush()
             os.fsync(f.fileno())
+            written = os.fstat(f.fileno()).st_size
+        if written != expected:
+            raise OSError(f"refusing to replace {path}: temp file holds {written} of {expected} bytes (#14320)")
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -127,94 +137,57 @@ _LOCK_DIR = Path(os.environ.get("OPENCLAW_LOCK_DIR") or (Path(os.environ.get("HO
 _SYNC_LOCK = _LOCK_DIR / "git-sync.lock.d"
 
 
-def _holder_alive(pid_text):
-    if not pid_text.isdigit():
-        return False
-    try:
-        os.kill(int(pid_text), 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:  # exists, owned by another user — still alive
-        return True
-    except OSError:
-        return False
+# The lock protocol (atomic owner-stamped acquire, holder-bound reclaim, owner-only release) has
+# ONE implementation, scripts/lib/git-sync-lock.sh, reached through the git-lock.sh CLI (#14595).
+# This used to be a Python copy of the mkdir protocol that read an ownerless lock as dead (so it
+# stole a lock another acquirer was still creating), reclaimed whatever lock was there at rename
+# time, and released with an unconditional rmtree.
+_GIT_LOCK_SH = Path(__file__).resolve().parents[1] / "git-lock.sh"
+_SYNC_LOCK_HELD = None  # the owner key git-lock.sh issued for the lock this process holds
 
 
-def _holder_is_leaked(pid_text):
-    """True iff the holder pid is a reclaimable leaked orphan — a bare `sleep`
-    reparented to PID 1 after a SIGKILLed lock-holder (#452). Mirrors the bash
-    holder_is_leaked() in scripts/lib/git-sync-lock.sh. Conservative: returns False
-    unless certain, so a legitimate live holder is never stolen. (macOS launchd is
-    PID 1, so the bare-`sleep` command match — not PPID alone — is the safe signal.)"""
+def _git_lock_cli(*args, timeout):
     import subprocess
-    if not pid_text.isdigit():
-        return False
-    try:
-        out = subprocess.run(
-            ["ps", "-o", "ppid=,comm=", "-p", pid_text],
-            capture_output=True, text=True,
-        ).stdout.strip()
-    except OSError:
-        return False
-    if not out:
-        return False  # no such process (dead) — handled by the dead-pid path
-    parts = out.split(None, 1)
-    if len(parts) != 2:
-        return False
-    ppid, cmd = parts[0], parts[1].strip()
-    if ppid != "1":
-        return False  # has a live parent → genuine holder
-    base = cmd.rsplit("/", 1)[-1]
-    return base == "sleep"
+    env = dict(os.environ, OPENCLAW_LOCK_DIR=str(_SYNC_LOCK.parent))
+    return subprocess.run(["bash", str(_GIT_LOCK_SH), *args], capture_output=True, text=True,
+                          env=env, timeout=timeout)
 
 
 def _acquire_sync_lock(timeout=30):
-    """Acquire the daemon's mkdir lock (with stale-holder reclaim). Returns True on
-    success, False if it couldn't be taken within `timeout`s — the caller then skips
-    the commit and relies on daemon pickup, so task creation never hangs on a wedged
-    lock. Mirrors scripts/git-lock.sh / openclaw-git-sync.sh acquire semantics."""
-    import random
-    import time
-    import shutil
-    _LOCK_DIR.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + timeout
-    # #6475: jittered exponential backoff (0.25s -> 3s cap, +-50% jitter) instead of a
-    # fixed 1s poll, so N sessions closing out together don't retry in lockstep against
-    # the daemon's mkdir lock (thundering herd = everyone times out together).
-    delay = 0.25
-    while True:
-        try:
-            _SYNC_LOCK.mkdir()
-            (_SYNC_LOCK / "pid").write_text(str(os.getpid()))
-            return True
-        except FileExistsError:
-            try:
-                holder = (_SYNC_LOCK / "pid").read_text().strip()
-            except OSError:
-                holder = ""
-            if _holder_alive(holder) and not _holder_is_leaked(holder):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                time.sleep(min(remaining, delay * random.uniform(0.5, 1.5)))
-                delay = min(delay * 2, 3.0)
-                continue
-            # dead, unknown, OR a leaked orphan holder (#452) — reclaim and retry.
-            # Reclaim by ATOMIC RENAME (audit 2026-10-01 finding 27): a check-then-rmtree let two
-            # acquirers that both saw the same dead holder delete each other's fresh lock. Only
-            # one rename wins; the loser's rename fails and it simply retries mkdir.
-            reclaimed = _SYNC_LOCK.with_name(f"{_SYNC_LOCK.name}.reclaim.{os.getpid()}")
-            try:
-                os.rename(_SYNC_LOCK, reclaimed)
-            except OSError:
-                continue  # another acquirer won the reclaim; retry mkdir against their lock
-            shutil.rmtree(reclaimed, ignore_errors=True)
+    """Acquire the git-sync lock for THIS process (the lock records os.getpid() as its holder,
+    so a crash here is reclaimed like any dead holder). Returns True on success, False if it
+    couldn't be taken within `timeout`s; the caller then skips the commit and relies on daemon
+    pickup, so task creation never hangs on a wedged lock."""
+    import subprocess
+    import sys
+    global _SYNC_LOCK_HELD
+    wait = max(0, int(timeout))
+    try:
+        r = _git_lock_cli("try-acquire", "--owner-pid", str(os.getpid()),
+                          "--timeout", str(wait), timeout=wait + 60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if r.stderr.strip():
+        print(r.stderr.strip(), file=sys.stderr)  # reclaim notices
+    out = r.stdout.strip()
+    if r.returncode != 0 or not out:
+        return False
+    _SYNC_LOCK_HELD = out.splitlines()[-1]
+    return True
 
 
 def _release_sync_lock():
-    import shutil
-    shutil.rmtree(_SYNC_LOCK, ignore_errors=True)
+    """Release the lock only if this process holds it; a lock that was reclaimed from us and
+    re-acquired by someone else is left alone."""
+    import subprocess
+    global _SYNC_LOCK_HELD
+    held, _SYNC_LOCK_HELD = _SYNC_LOCK_HELD, None
+    if not held:
+        return
+    try:
+        _git_lock_cli("release", "--token", held, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        pass  # never fails the mutation; a lock we still hold is reclaimed once we exit
 
 
 def _git(*args):

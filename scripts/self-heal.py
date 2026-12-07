@@ -22,7 +22,14 @@ Run modes:
   --apply     perform the safe auto-heals (default for the scheduled run)
   --json      emit machine-readable JSON only (no human summary on stderr)
 """
-import argparse, json, os, re, subprocess, sys, glob, datetime, time
+import argparse, json, os, re, shlex, subprocess, sys, glob, datetime, time
+import http.client
+import urllib.error
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import log as _log  # noqa: E402  (shared structured logger, scripts/lib/log.py)
+
+LOG = _log.get_logger("self-heal")
 
 REPO = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
 HOME = os.path.expanduser("~")
@@ -88,13 +95,13 @@ PASS, ALERT = "PASS", "ALERT"
 
 # Escalation tiers (per agent-escalation-thresholds.md):
 #   auto  → fixed silently, no human, no record beyond the report
-#   agent → a session must act, but it is NOT an Ant decision → self-heal worklist
-#           (consumed by the next <<MACHINE_1_ID>> session; never pinged to Ant)
+#   agent → a session must act, but it is NOT an the owner decision → self-heal worklist
+#           (consumed by the next <<MACHINE_1_ID>> session; never pinged to the owner)
 #   ant   → trips the escalation bar (money / irreversible-high-cost / external /
-#           secrets / destructive-ambiguous) → @Ant decide-and-present ping
+#           secrets / destructive-ambiguous) → @the owner decide-and-present ping
 AUTO, AGENT, ANT = "auto", "agent", "ant"
 
-# Per-finding tier. Default for a needs-action finding is AGENT — Ant is pinged ONLY
+# Per-finding tier. Default for a needs-action finding is AGENT — the owner is pinged ONLY
 # when a check explicitly returns escalation=ANT (none do today; the tier is reserved
 # for findings that genuinely match the bar, e.g. a future leaked-secret meter).
 DEFAULT_TIER = AGENT
@@ -123,7 +130,7 @@ TMUX_ACTIVE_MARKERS = (
 def sh(cmd, timeout=60):
     # METIS_PYTHON pins children to the interpreter running this harness. Needed
     # because command-checks run under `bash -lc`, whose /etc/profile rebuilds
-    # PATH (Ant's real PATH lives in zsh files bash never sources) and resolves
+    # PATH (the owner's real PATH lives in zsh files bash never sources) and resolves
     # python3 to a yaml-less /usr/local/bin install — the taxonomy meter died
     # under it (found 2026-06-11). An env var survives profile sourcing; PATH
     # does not.
@@ -131,7 +138,7 @@ def sh(cmd, timeout=60):
     try:
         p = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=timeout, env=env)
         return p.returncode, (p.stdout or "") + (p.stderr or "")
-    except Exception as e:
+    except (subprocess.SubprocessError, OSError) as e:
         return 1, str(e)
 
 
@@ -238,7 +245,7 @@ def heal_symlinks(apply):
                 "detail": f"skipped: {REPO} is a linked worktree, not the canonical clone"}
     try:
         m = json.load(open(manifest))
-    except Exception as e:
+    except (OSError, ValueError) as e:
         return {"name": "symlinks", "status": NEEDS_HUMAN,
                 "detail": f"cannot read mirror-manifest.json: {e}", "actions": []}
     for entry in m.get("symlinks", []):
@@ -255,7 +262,7 @@ def heal_symlinks(apply):
                 os.makedirs(os.path.dirname(link), exist_ok=True)
                 os.symlink(want, link)
                 actions.append(f"relinked {entry['link']} → {entry['target']}")
-            except Exception as e:
+            except OSError as e:
                 actions.append(f"FAILED relink {entry['link']}: {e}")
         else:
             actions.append(f"would relink {entry['link']} → {entry['target']}")
@@ -297,7 +304,7 @@ def heal_hook_exec(apply):
                     try:
                         os.chmod(f, os.stat(f).st_mode | 0o111)
                         actions.append(f"chmod +x {rel}")
-                    except Exception as e:
+                    except OSError as e:
                         actions.append(f"FAILED chmod {rel}: {e}")
                         continue
                 else:
@@ -331,7 +338,7 @@ def check_hook_wiring(apply):
     settings = os.path.join(HOME, ".claude", "settings.json")
     try:
         blob = open(settings).read()
-    except Exception as e:
+    except OSError as e:
         return {"name": "hook-wiring", "status": NEEDS_HUMAN, "detail": f"no settings.json: {e}", "actions": []}
     # Hooks that MUST be wired (the enforcement/identity set).
     required = ["hook-signoff-gate.sh", "hook-alerts.sh", "hook-session-init.sh",
@@ -367,7 +374,7 @@ def check_docindex_drift(apply):
     rc, out = sh([sys.executable, verifier, "--json"])
     try:
         data = json.loads(out)
-    except Exception:
+    except (ValueError, TypeError):
         return {"name": "docindex-drift", "status": OK, "detail": "verifier output unparseable — skipped", "actions": []}
     dead = data.get("dead", [])
     if not dead:
@@ -392,7 +399,7 @@ def check_artifact_integrity(apply):
     rc, out = sh([sys.executable, auditor, "--json"])
     try:
         data = json.loads(out)
-    except Exception:
+    except (ValueError, TypeError):
         return {"name": "artifact-integrity", "status": OK, "detail": "auditor output unparseable — skipped", "actions": []}
     lost = data.get("lost", [])  # genuinely lost from origin/main, NOT allowlisted
     if not lost:
@@ -716,18 +723,37 @@ def _drain_wedge_note_pending(sig):
     Any read/parse error is treated as brand-new (age 0) so a corrupt/absent marker can never
     by itself justify the destructive recovery — it fails toward NOT acting."""
     now = int(time.time())
+    alerted = False
     try:
         with open(DRAIN_WEDGE_PENDING) as f:
-            first = int(json.load(f).get("first_ts", now))
+            rec = json.load(f)
+        first = int(rec.get("first_ts", now))
+        alerted = bool(rec.get("alerted"))
     except (OSError, ValueError, TypeError, AttributeError):
         first = now
     try:
         os.makedirs(os.path.dirname(DRAIN_WEDGE_PENDING), exist_ok=True)
         with open(DRAIN_WEDGE_PENDING, "w") as f:
-            json.dump({"first_ts": first, "sig": sig, "last_ts": now}, f)
+            json.dump({"first_ts": first, "sig": sig, "last_ts": now, "alerted": alerted}, f)
     except OSError:
         pass
     return now - first
+
+
+def _drain_wedge_mark_alerted():
+    """True the first time it is called for the current pending wedge, so a stuck wedge pages
+    once instead of every self-heal pass."""
+    try:
+        with open(DRAIN_WEDGE_PENDING) as f:
+            rec = json.load(f)
+        if rec.get("alerted"):
+            return False
+        rec["alerted"] = True
+        with open(DRAIN_WEDGE_PENDING, "w") as f:
+            json.dump(rec, f)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return True
 
 
 def _drain_wedge_clear_pending():
@@ -758,13 +784,133 @@ def _drain_wedge_alert(msg):
     sh(["bash", os.path.join(REPO, "scripts", "discord-alert.sh"), msg], timeout=30)
 
 
+DRAIN_WIP_PREFIX = "self-heal/drain-wip-"
+DRAIN_WIP_RELAND_CLASS = "drain-wip-reland"
+
+
+def _reland_drain_wip(branch, run=None):
+    """Land one preserved drain-wip branch onto origin/main. Why: the wedge recovery below
+    branches local commits and resets, but nothing ever merged the branch back, so 182 <<MACHINE_2_ID>>
+    commits (task state, memories, working-context prunes) silently never reached main
+    (2026-10-15; the 09-10 and 09-29 branches were the same failure). Works in a throwaway
+    worktree off origin/main so the live checkout is never touched; the state merge drivers
+    resolve tasks.json/leases, projections are re-rendered, and the push happens only on the
+    merge gate's exact GO line. Returns (outcome, detail); outcome is landed | noop | retry |
+    conflict | gate."""
+    run = run or (lambda cmd, cwd=REPO, timeout=300: _sh_in(cmd, cwd, timeout))
+    ts = branch[len(DRAIN_WIP_PREFIX):] or "x"
+    wt = os.path.join(HOME, "metis-os-worktrees", f"reland-{ts}")
+    def cleanup():
+        run(["git", "worktree", "remove", "--force", wt])
+    run(["git", "worktree", "remove", "--force", wt])
+    rc, out = run(["git", "worktree", "add", "--detach", wt, "origin/main"])
+    if rc != 0:
+        return "retry", f"worktree add failed: {out.strip()[:160]}"
+    try:
+        rc, out = run(["git", "merge", "--no-edit", "-m",
+                       f"sync: re-land {branch} (self-heal drain recovery)", branch], cwd=wt)
+        if rc != 0:
+            _, files = run(["git", "diff", "--name-only", "--diff-filter=U"], cwd=wt)
+            run(["git", "merge", "--abort"], cwd=wt)
+            return "conflict", "conflicts: " + ", ".join(files.split()[:8])
+        rc, _ = run(["git", "diff", "--quiet", "origin/main", "HEAD"], cwd=wt)
+        if rc == 0:
+            run(["git", "branch", "-D", branch])
+            return "noop", "already on main by content; branch removed"
+        run([sys.executable, "scripts/render-tier1-state.py"], cwd=wt)
+        run(["git", "add", "-A", "workspace/state", "docs/process"], cwd=wt)
+        run(["git", "commit", "-q", "-m", f"sync: re-render projections after re-landing {branch}"], cwd=wt)
+        rc, out = run(["bash", "scripts/pre-merge-check.sh"], cwd=wt, timeout=900)
+        verdict = next((l for l in out.splitlines() if l.startswith(("GO — ", "NO-GO — "))), "")
+        if not verdict.startswith("GO — "):
+            return "gate", (verdict or out.strip()[-160:])[:200]
+        rc, out = run(["git", "push", "-q", "origin", "HEAD:main"], cwd=wt)
+        if rc != 0:
+            return "retry", f"push refused (main moved?): {out.strip()[:120]}"
+        run(["git", "branch", "-D", branch])
+        return "landed", "merged and pushed to main; branch removed"
+    finally:
+        cleanup()
+
+
+def _sh_in(cmd, cwd, timeout):
+    env = dict(os.environ, METIS_PYTHON=sys.executable)
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+    except (subprocess.SubprocessError, OSError) as e:
+        return 1, str(e)
+
+
+def _mint_drain_wip_task(entries):
+    """One governed task to land stuck drain-wip branches by hand (deduped by class)."""
+    existing = _existing_open_mint_task(DRAIN_WIP_RELAND_CLASS)
+    if existing:
+        return {"action": "skipped", "reason": f"open task {existing} already exists"}
+    task_id = _default_alloc_id()
+    if not task_id:
+        return {"action": "mint-failed", "reason": "alloc-id failed"}
+    lines = "\n".join(f"- {e['detail'][:200]}" for e in entries)
+    patch = {
+        "taskId": task_id, "title": "land-stuck-self-heal-drain-wip-branches", "priority": "P2",
+        "state": "queued", "owner": "either", "project": "ops", "area": "OpenClaw Infrastructure",
+        "agent": "claude", "machine": "either",
+        "summary": "Self-heal preserved local commits on drain-wip branches that could not auto-land "
+                   "(conflict or NO-GO gate). Land them by hand so the work reaches main.",
+        "why": "Unlanded drain-wip branches mean commits that never reach main (the 2026-10-15 "
+               "<<MACHINE_2_ID>> loss: task state, memories, working-context prunes). Stuck:\n" + lines,
+        "how": "In a worktree off origin/main: git merge <branch>, resolve (prefer the side already "
+               "re-landed newer on main), render-tier1-state.py, pre-merge-check.sh, PR + merge on "
+               "the exact GO line, then delete the branch. Stuck:\n" + lines,
+        "origin": "system", "originRef": f"self-heal-auto-mint:{DRAIN_WIP_RELAND_CLASS} ({_now()})",
+    }
+    ok, out = _default_create_task(patch)
+    return {"action": "minted", "taskId": task_id} if ok else {"action": "mint-failed", "reason": (out or "")[:200]}
+
+
+def heal_drain_wip_reland(apply, run=None, mint=None, alert=None):
+    """Every pass, try to land each self-heal/drain-wip-* branch on the primary checkout. A lost
+    push race just retries next pass; a conflict or NO-GO gate pages once and mints one task
+    (deduped by class) so a session lands it by hand. Dry-run only reports."""
+    name = DRAIN_WIP_RELAND_CLASS
+    if os.path.realpath(REPO) != os.path.realpath(os.path.join(HOME, "metis-os")):
+        return {"name": name, "status": OK, "detail": "not the primary checkout", "actions": []}
+    _, out = sh(["git", "for-each-ref", "--format=%(refname:short)", f"refs/heads/{DRAIN_WIP_PREFIX}*"])
+    branches = sorted(b for b in out.split() if b.startswith(DRAIN_WIP_PREFIX))
+    if not branches:
+        return {"name": name, "status": OK, "detail": "no preserved drain-wip branches", "actions": []}
+    if not apply:
+        return {"name": name, "status": NEEDS_HUMAN,
+                "detail": f"{len(branches)} drain-wip branch(es) not yet re-landed: {', '.join(branches)}",
+                "actions": ["apply mode merges each onto origin/main via a worktree + merge gate"]}
+    alert = alert or _drain_wedge_alert
+    results, stuck = [], []
+    for b in branches:
+        outcome, detail = _reland_drain_wip(b, run=run)
+        results.append(f"{b}: {outcome} ({detail})")
+        if outcome in ("conflict", "gate"):
+            stuck.append((b, detail))
+    if not stuck:
+        return {"name": name, "status": HEALED if any(": landed" in r or ": noop" in r for r in results) else OK,
+                "detail": "; ".join(results), "actions": results}
+    host = os.uname().nodename.split(".")[0]
+    mint = mint or _mint_drain_wip_task
+    m = mint([{"ts": _now(), "detail": f"{b}: {d}"} for b, d in stuck])
+    if m.get("action") == "minted":
+        alert(f"self-heal on {host}: {len(stuck)} preserved drain-wip branch(es) could not "
+              f"auto-land ({'; '.join(f'{b}: {d}' for b, d in stuck)[:300]}). Task {m.get('taskId')} "
+              f"minted to land by hand.")
+    return {"name": name, "status": NEEDS_HUMAN, "detail": "; ".join(results),
+            "actions": results + [f"task: {m.get('taskId') or m.get('reason')}"]}
+
+
 def heal_drain_clone_sync_wedge(apply):
     """#5275: detect + safely recover the ff-only auto-sync wedge on a drain clone (a
     checkout a relay poller drains). Detect = behind origin/main AND ff-only would be
     refused (diverged local commits and/or dirty tracked files). Recover (apply mode) =
-    isolate the WIP first — stash tracked dirt, branch local commits — then converge to
-    origin (ff-merge when possible, reset --hard only after both preservation steps are
-    verified), and page via discord-alert.sh with where the WIP now lives. Dry-run =
+    stash tracked dirt, then fast-forward to origin, and page via discord-alert.sh with where
+    the WIP now lives. With local commits not on origin it never moves the checkout: it pages
+    once and reports (task 14110, 2026-11-06: a reset there parked 100 commits). Dry-run =
     REPORT the wedge + the recovery plan, touch nothing."""
     name = "drain-clone-sync-wedge"
     # Gate: only a drain/appliance clone — a machine running a relay poller, healing the
@@ -822,6 +968,20 @@ def heal_drain_clone_sync_wedge(apply):
                           f"auto-sync churn self-converges; watching, no action taken",
                 "actions": []}
     wedge = f"{wedge}; PERSISTED {age // 60}m"
+    if ahead > 0:
+        # Local commits that never reached origin mean pushes are failing (on 2026-11-06 a red
+        # pre-push check held every push for an hour). Resetting here parked 100 commits on a
+        # side branch and stashed live state files out from under running sessions (task 14110).
+        # Never move the live checkout off unpushed commits: report, page once, touch nothing.
+        if apply and _drain_wedge_mark_alerted():
+            _drain_wedge_alert(f"self-heal on {host}: {ahead} local commit(s) on ~/metis-os have not "
+                               f"reached origin for {age // 60}m ({wedge}). Pushes are likely blocked "
+                               f"(check ~/.openclaw/logs/git-sync.log and the pre-push gate). "
+                               f"Checkout left untouched.")
+        return {"name": name, "status": NEEDS_HUMAN,
+                "detail": f"UNPUSHED: {wedge} — checkout left untouched (never reset off local commits)",
+                "actions": ["find why pushes fail (git-sync.log, pre-push gate) and fix it; "
+                            "the auto-sync daemon then merges and pushes on its own"]}
     if not apply:
         return {"name": name, "status": NEEDS_HUMAN,
                 "detail": f"WEDGED: {wedge}",
@@ -834,6 +994,7 @@ def heal_drain_clone_sync_wedge(apply):
     # Step 1 — isolate dirty tracked WIP into a stash (reversible; untracked files are left
     # alone — reset --hard preserves them anyway).
     if dirty:
+        os.environ["GIT_ALLOW_SHARED_STASH"] = "1"   # self-heal restores this stash itself (#13995 guard)
         rc, out = sh(["git", "stash", "push", "-m", f"self-heal drain-wedge isolate {ts}"], timeout=120)
         rc2, out2 = sh(["git", "status", "--porcelain"])
         still_dirty = [l for l in out2.splitlines() if l.strip() and not l.startswith("??")] if rc2 == 0 else ["?"]
@@ -846,29 +1007,10 @@ def heal_drain_clone_sync_wedge(apply):
                               "before any destructive step",
                     "actions": [f"git stash said: {out.strip()[:200]}", "recover by hand"]}
         actions.append(f"stashed {len(dirty)} dirty tracked file(s): 'self-heal drain-wedge isolate {ts}'")
-    # Step 2 — preserve local commits on a branch before the checkout moves.
-    branch = None
-    if ahead > 0:
-        branch = f"self-heal/drain-wip-{ts}"
-        rc, out = sh(["git", "branch", branch, "HEAD"])
-        rc2, _ = sh(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"])
-        if rc != 0 or rc2 != 0:
-            _drain_wedge_alert(f"🔴 self-heal on {host}: drain clone WEDGED ({wedge}) and "
-                               f"branching the {ahead} local commit(s) FAILED — NOT proceeding "
-                               f"to reset. Recover by hand.")
-            return {"name": name, "status": NEEDS_HUMAN,
-                    "detail": f"WEDGED ({wedge}); could not branch the {ahead} local commit(s) — "
-                              "recovery halted before any destructive step",
-                    "actions": [f"git branch said: {out.strip()[:200]}", "recover by hand"]}
-        actions.append(f"preserved {ahead} local commit(s) on branch {branch}")
-    # Step 3 — converge. ff-merge when the history allows it; reset --hard ONLY now that the
-    # WIP is verifiably isolated (stash confirmed empty-tree, commits confirmed on a branch).
-    if ahead == 0:
-        rc, out = sh(["git", "merge", "--ff-only", "origin/main"], timeout=120)
-        actions.append("git merge --ff-only origin/main")
-    else:
-        rc, out = sh(["git", "reset", "--hard", "origin/main"], timeout=120)
-        actions.append("git reset --hard origin/main (WIP already isolated above)")
+    # Step 2 — converge. Only reached with no local commits (ahead > 0 returned above), so a
+    # fast-forward is always possible once the dirt is stashed.
+    rc, out = sh(["git", "merge", "--ff-only", "origin/main"], timeout=120)
+    actions.append("git merge --ff-only origin/main")
     rc2, head = sh(["git", "rev-parse", "HEAD"])
     rc3, origin = sh(["git", "rev-parse", "origin/main"])
     converged = rc == 0 and rc2 == 0 and rc3 == 0 and head.strip() == origin.strip()
@@ -883,7 +1025,7 @@ def heal_drain_clone_sync_wedge(apply):
     _drain_wedge_touch_ok(f"recovered wedge behind={behind} ahead={ahead} dirty={len(dirty)}")
     _drain_wedge_alert(f"🟠 self-heal on {host}: drain clone was WEDGED ({wedge}) — recovered "
                        f"safely. WIP isolated first: {wip_note}. Clone now at origin/main; "
-                       f"reclaim the WIP from the stash/branch when wanted.")
+                       f"preserved commits re-land automatically (drain-wip-reland).")
     return {"name": name, "status": HEALED,
             "detail": f"recovered ff-only sync wedge (was {wedge}); WIP isolated: {wip_note}",
             "actions": actions}
@@ -906,7 +1048,7 @@ def heal_tag_intake(apply):
     import socket as _socket
     _user = os.environ.get("USER") or ""
     _host = (_socket.gethostname() or "").lower()
-    if not (_user == "Ant" or "<<MACHINE_1_ID>>" in _host):
+    if not (_user == "the owner" or "<<MACHINE_1_ID>>" in _host):
         return {"name": "notion-tag-intake", "status": OK, "detail": "skipped on non-<<MACHINE_1_ID>> (lane runs on <<MACHINE_1_ID>> only)", "actions": []}
     # launchctl is the macOS/<<MACHINE_1_ID>> signal; absent on Linux cloud containers → not applicable.
     if sh(["bash", "-lc", "command -v launchctl >/dev/null 2>&1"])[0] != 0:
@@ -937,8 +1079,8 @@ def check_lane_bloat(apply):
             tok = int(d.get(f"agent:{lane}:main", {}).get("inputTokens") or 0)
             if tok > 20_000:
                 bloated.append(f"{lane}:{tok:,}")
-        except Exception:
-            pass
+        except (OSError, ValueError, AttributeError, TypeError) as e:
+            LOG.debug("lane-bloat token read failed: %s", e)
     if not bloated:
         return {"name": "lane-bloat", "status": OK, "detail": "no lane over 20k tokens", "actions": []}
     return {"name": "lane-bloat", "status": NEEDS_HUMAN, "detail": "bloated lane(s): " + ", ".join(bloated),
@@ -1056,7 +1198,9 @@ ROUTING_FIELDS = ("ts", "role", "engine", "engine_requested", "engine_policy_def
                   "traffic",
                   "machine", "runtime", "task_features", "verdict", "artifact_kind",
                   "output_chars", "schema",
-                  # provider attribution (Ant 2026-09-03): `engine` is a TIER name, so
+                  # join key for quality verdicts and real outcomes (#16720)
+                  "run_id",
+                  # provider attribution (the owner 2026-09-03): `engine` is a TIER name, so
                   # without these the studio-vs-<<MACHINE_1_ID>> serving node is unrecoverable
                   # once a record is evicted here. Additive; old rows simply lack them.
                   "provider", "model")
@@ -1142,7 +1286,7 @@ def heal_log_rotation(apply):
                             for raw in evicted:
                                 try:
                                     rec = json.loads(raw)
-                                except Exception:
+                                except ValueError:
                                     continue
                                 rf.write(json.dumps(_slim_routing_record(rec),
                                                     separators=(",", ":")) + "\n")
@@ -1423,7 +1567,7 @@ _MC_ORIGINS = ("<<MACHINE_1_ID>>", "<<MACHINE_2_ID>>")  # the two CF-pool servin
 
 def _mc_node_registry():
     """{key: (ssh_user, tailnet_host)} from the canonical registry; literal fallback."""
-    fallback = {"<<MACHINE_1_ID>>": ("Ant", "<<MACHINE_1_ID>>.<<TAILNET_DOMAIN>>"),
+    fallback = {"<<MACHINE_1_ID>>": ("the owner", "<<MACHINE_1_ID>>.<<TAILNET_DOMAIN>>"),
                 "<<MACHINE_2_ID>>": ("<<MACHINE_2_USER>>", "<<MACHINE_2_HOSTNAME>>.<<TAILNET_DOMAIN>>")}
     try:
         m = json.load(open(os.path.join(REPO, "docs/process/service-endpoints.json")))["machines"]
@@ -1432,7 +1576,8 @@ def _mc_node_registry():
             info = m.get(k, {})
             reg[k] = (info.get("user") or fallback[k][0], info.get("tailnetHost") or fallback[k][1])
         return reg
-    except Exception:
+    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
+        LOG.debug("service-endpoints registry unreadable, using fallback: %s", e)
         return fallback
 
 # Snippet emitted to each origin (local or over ssh). Prints the node's EFFECTIVE
@@ -1510,7 +1655,7 @@ def _collect_mc_node_ids():
     if mock:
         try:
             return json.load(open(mock))
-        except Exception as e:
+        except (OSError, ValueError) as e:
             return {"_mockerror": {"reachable": False, "detail": f"mock load failed: {e}"}}
     reg = _mc_node_registry()
     me = os.environ.get("USER") or ""
@@ -1573,7 +1718,7 @@ def _mc_parity_verdict(nodes):
     false alarm (the fail-soft requirement). Divergence -> NEEDS_HUMAN, agent tier.
 
     Two checks run AHEAD of that source comparison, because source parity is not what
-    the front door serves (2026-08-19, the unstyled cockpit on Ant's phone):
+    the front door serves (2026-08-19, the unstyled cockpit on the owner's phone):
       1. the origins disagree about the BUILT bundle — the direct cause: one origin's
          HTML names chunk hashes the other never built, so whichever origin the pool
          hands the follow-up asset GET to answers 404 and the page renders raw;
@@ -1659,7 +1804,8 @@ def _mc_parity_converge():
     now = int(time.time())
     try:
         last = int((open(_MC_PARITY_HEAL_MARK).read().strip() or "0"))
-    except Exception:
+    except (OSError, ValueError) as e:
+        LOG.debug("mc-parity heal marker unreadable: %s", e)
         last = 0
     if now - last < _MC_PARITY_HEAL_AFTER:
         ago, wait = (now - last) // 60, (_MC_PARITY_HEAL_AFTER - (now - last)) // 60
@@ -1669,7 +1815,7 @@ def _mc_parity_converge():
     try:
         os.makedirs(os.path.dirname(_MC_PARITY_HEAL_MARK), exist_ok=True)
         open(_MC_PARITY_HEAL_MARK, "w").write(str(now))
-    except Exception as e:
+    except OSError as e:
         return False, [f"SKIP: could not record the attempt marker ({e}) — refusing to "
                        "deploy without backoff state"]
     # 76s on the measured both-origin run; 420 leaves room for a cold npm install.
@@ -1699,7 +1845,7 @@ def check_mc_origin_parity(apply):
     because each gate compares served-vs-disk WITHIN one origin. No marker is written,
     so the drain has nothing to act on. Measured 2026-10-12 — a both-origin deploy
     exited 0 with ORIGIN-OK on each origin while the pool stayed split on two buildIds,
-    and a second full deploy moved neither. The symptom is Ant's phone rendering the
+    and a second full deploy moved neither. The symptom is the owner's phone rendering the
     cockpit as unstyled HTML, because a page load straddling two origins 404s the chunk
     hashes its own HTML names.
 
@@ -1739,7 +1885,8 @@ def check_detector_gaps(apply):
     until someone writes the check or confirms it's obsolete."""
     try:
         gaps = json.load(open(HEALTH_CHECKS_FILE)).get("gaps", [])
-    except Exception:
+    except (OSError, ValueError, AttributeError) as e:
+        LOG.debug("health-checks gaps unreadable: %s", e)
         gaps = []
     if not gaps:
         return {"name": "detector-gaps", "status": OK, "detail": "no open detector gaps", "actions": []}
@@ -1848,16 +1995,17 @@ def heal_ollama_allowlist(apply):
 
 def check_claude_auth_status(apply):
     """Surface a RED Claude-auth verdict (from verify-claude-auth.sh's RunAtLoad run) into
-    the AGENT worklist, so a session auto-picks it up instead of Ant having to notice+relay.
+    the AGENT worklist, so a session auto-picks it up instead of the owner having to notice+relay.
     The verify script already auto-recovers a clobbered token from its backup; a status of
     'fail' here means it could NOT self-recover (token expired → needs interactive
-    `claude setup-token`, which only Ant can run). Read-only: the verify script owns heal."""
+    `claude setup-token`, which only the owner can run). Read-only: the verify script owns heal."""
     status_file = os.path.join(HOME, ".openclaw", "claude-auth-verify.status")
     if not os.path.exists(status_file):
         return {"name": "claude-auth", "status": OK, "detail": "no verify run yet (verify-claude-auth.sh)", "actions": []}
     try:
         s = json.load(open(status_file))
-    except Exception:
+    except (OSError, ValueError, AttributeError) as e:
+        LOG.debug("claude-auth status unreadable: %s", e)
         return {"name": "claude-auth", "status": OK, "detail": "auth status unreadable (ignored)", "actions": []}
     if s.get("state") == "ok":
         return {"name": "claude-auth", "status": OK,
@@ -1866,7 +2014,7 @@ def check_claude_auth_status(apply):
     return {"name": "claude-auth", "status": NEEDS_HUMAN, "escalation": AGENT,
             "detail": f"Claude auth RED on {host} and self-recovery failed: {s.get('reason','?')}",
             "actions": [f"triage {host}: run scripts/verify-claude-auth.sh to confirm",
-                        f"if token EXPIRED → only Ant can fix: `claude setup-token` on {host}, then recreate ~/.claude-oauth.env (chmod 600)",
+                        f"if token EXPIRED → only the owner can fix: `claude setup-token` on {host}, then recreate ~/.claude-oauth.env (chmod 600)",
                         "if a peer machine still has a valid token, copy ~/.claude-oauth.env across to recover without setup-token"]}
 
 
@@ -1875,14 +2023,15 @@ def check_rc_logout(apply):
     AGENT worklist. Since claude-tmux.sh made ALL interactive sessions run on the shared keychain
     cred (commit fc29f25f5), the old refresh-token race (CC #24317/#27933) could recur at 6-7
     concurrent rc:on sessions; the monitor watches each pane's live statusline for an rc:on→rc:off
-    flip. A 'logout' state here means a session lost RC — re-login is interactive (Ant/computer-
+    flip. A 'logout' state here means a session lost RC — re-login is interactive (the owner/computer-
     control OAuth), so it routes to an agent to triage. Read-only: the monitor owns detection."""
     status_file = os.path.join(HOME, ".openclaw", "rc-logout-monitor.status")
     if not os.path.exists(status_file):
         return {"name": "rc-logout", "status": OK, "detail": "no monitor run yet (rc-logout-monitor.py)", "actions": []}
     try:
         s = json.load(open(status_file))
-    except Exception:
+    except (OSError, ValueError, AttributeError) as e:
+        LOG.debug("rc-logout status unreadable: %s", e)
         return {"name": "rc-logout", "status": OK, "detail": "rc-logout status unreadable (ignored)", "actions": []}
     st = s.get("state")
     if st in ("ok", "skip"):
@@ -1898,7 +2047,7 @@ def check_rc_logout(apply):
 
 # ── load-spike / runaway-process detector (#479) ──────────────────────────────
 # The #471 pre-push-gate fork bomb drove <<MACHINE_1_ID>> to load ~480 and starved the tailnet; it
-# was only caught when Ant saw Metis unreachable on his phone. This samples the 1-min load
+# was only caught when the owner saw Metis unreachable on his phone. This samples the 1-min load
 # average + process count twice; the runaway-spawn (fork-bomb) signature is HIGH load AND a
 # rapidly climbing process count across the samples. Detection + phone alert is the primary
 # value; an auto-kill of the runaway subtree is OPT-IN (LOAD_SPIKE_AUTOKILL=1) and NEVER
@@ -2020,7 +2169,7 @@ def check_unpruned_dirs(apply):
 
 def check_load_spike(apply):
     """Layer-B meter (#479): detect a runaway process-spawn (fork-bomb) signature — HIGH 1-min
-    load AND a rapidly climbing process count — and alert Ant. Auto-kill of the runaway subtree
+    load AND a rapidly climbing process count — and alert the owner. Auto-kill of the runaway subtree
     is opt-in (LOAD_SPIKE_AUTOKILL=1) and never targets a protected core-service comm."""
     try:
         load1 = os.getloadavg()[0]
@@ -2069,7 +2218,7 @@ def heal_pace_governor_agent(apply):
     mode; reports otherwise."""
     import getpass
     user = getpass.getuser()
-    label = {"Ant": "ant.weekly-pace-governor",
+    label = {"the owner": "ant.weekly-pace-governor",
              "<<MACHINE_2_USER>>": "<<MACHINE_2_USER>>.weekly-pace-governor"}.get(user, "antb.publish-budget-signal")
     plist_src = os.path.join(REPO, "scripts", "launchagents", f"{label}.plist")
     if not os.path.exists(plist_src):
@@ -2128,7 +2277,8 @@ def _converge_undeclared_agents(loaded, declared, host, apply):
     if os.path.exists(base_path):
         try:
             baseline = set(json.load(open(base_path)).get("unmanaged", []))
-        except Exception:
+        except (OSError, ValueError, AttributeError, TypeError) as e:
+            LOG.debug("unmanaged-agent baseline unreadable: %s", e)
             baseline = None
     _NOTE = ("accepted-unmanaged launchd agents (loaded, in the fleet namespace, but not in "
              "this machine's convergence roster in config/infrastructure.json). A newly-"
@@ -2152,6 +2302,74 @@ def _converge_undeclared_agents(loaded, declared, host, apply):
     # re-reports every run, like every other self-heal meter, until a session declares/accepts/
     # removes it. Self-scoped: reads/writes only THIS machine's own state.
     return {"new": new, "note": f"{len(new)} new undeclared, not in roster or baseline ({', '.join(new)})"}
+
+
+PACE_GOV_LOG = os.path.join(HOME, ".openclaw", "logs", "weekly-pace-governor.jsonl")
+PACE_STALL_WINDOW_H = 7 * 24
+
+
+def _pace_dispatches(hours=PACE_STALL_WINDOW_H, path=None):
+    """Per-worker dispatch records from the governor log within the window (newest last)."""
+    path = path or PACE_GOV_LOG
+    if not os.path.exists(path):
+        return None
+    cutoff = time.time() - hours * 3600
+    out = []
+    for line in open(path):
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            r = json.loads(line)
+            ts = datetime.datetime.fromisoformat(r.get("ts", "")).timestamp()
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if ts < cutoff:
+            continue
+        for d in r.get("dispatched") or []:
+            if isinstance(d, dict):
+                out.append(dict(d, run_ts=r.get("ts")))
+    return out
+
+
+def check_pace_dispatch_stalls(apply):
+    """Dispatched tasks that landed in a void (#5905). The weekly-pace governor records every
+    headless worker it runs; since #5905 each record carries the worker's structured ack and a
+    durable-action verdict (status dispatched|stalled|timeout-killed|error:*). This surfaces the
+    metric the task asked for — % of dispatches acknowledged, stalls in the window — and names
+    each stalled task so it is re-queued on purpose rather than silently. Detect-only."""
+    recs = _pace_dispatches()
+    if recs is None:
+        return {"name": "pace-dispatch-stalls", "status": OK,
+                "detail": "governor log not present on this machine", "actions": []}
+    if not recs:
+        return {"name": "pace-dispatch-stalls", "status": OK,
+                "detail": f"0 governor dispatches in the last {PACE_STALL_WINDOW_H // 24}d", "actions": []}
+    judged = [r for r in recs if "ack" in r]          # records written since the ack landed
+    acked = [r for r in judged if r.get("ack")]
+    stalled = [r for r in recs if r.get("status") == "stalled"]
+    killed = [r for r in recs if str(r.get("status", "")).startswith(("timeout", "error"))]
+    ack_pct = round(100 * len(acked) / len(judged)) if judged else None
+    metric = (f"dispatches {len(recs)} in {PACE_STALL_WINDOW_H // 24}d · "
+              f"ack {ack_pct if ack_pct is not None else 'n/a'}% "
+              f"({len(acked)}/{len(judged)} judged, {len(recs) - len(judged)} pre-ack) · "
+              f"stalled {len(stalled)} · killed/errored {len(killed)}")
+    if not stalled and (ack_pct is None or ack_pct == 100):
+        return {"name": "pace-dispatch-stalls", "status": OK, "detail": metric, "actions": []}
+    actions = []
+    for r in stalled[-6:]:
+        tail = (r.get("report") or "").strip().replace("\n", " ")[-160:]
+        actions.append(f"stalled {r.get('taskId') or r.get('task')} @ {str(r.get('run_ts'))[:16]}: "
+                       f"rc={r.get('rc')} turns={r.get('num_turns')} state={r.get('stateAfter')} "
+                       f"commits={r.get('commits', 'n/a')} uncommitted={r.get('uncommitted', 'n/a')}"
+                       + (f" — worker said: {tail}" if tail else " — no report"))
+    unacked = [r for r in judged if not r.get("ack")]
+    for r in unacked[-3:]:
+        actions.append(f"no structured ack from worker for {r.get('taskId') or r.get('task')} "
+                       f"@ {str(r.get('run_ts'))[:16]} (rc={r.get('rc')}, status={r.get('status')})")
+    actions.append("worker output: tail ~/.openclaw/logs/weekly-pace-governor.out; the task is back on the "
+                   "free board (python3 scripts/free-work.py) — re-dispatch or block it with the reason")
+    return {"name": "pace-dispatch-stalls", "status": NEEDS_HUMAN, "detail": metric, "actions": actions}
 
 
 def check_launchd_desired_state(apply):
@@ -2194,11 +2412,27 @@ def check_launchd_desired_state(apply):
     loaded = {parts[-1] for parts in (ln.split() for ln in out.splitlines()[1:]) if len(parts) >= 3}
     healed, load_failed, missing_plist, would_load = [], [], [], []
     reasserted, would_reassert, reassert_failed, drift_detected = [], [], [], []
+    installed, would_install, install_failed = [], [], []
     for label in declared:
         plist = os.path.join(HOME, "Library", "LaunchAgents", f"{label}.plist")
         if label not in loaded:
             if not os.path.exists(plist):
-                missing_plist.append(label)
+                # A fleet-wide label with a repo source has no live state an install could
+                # regress, so converge it like a drifted plist (installer is idempotent and
+                # path-substituting). 2026-11-09: ant.fleet-status-fastsync sat ABSENT on <<MACHINE_1_ID>>
+                # for 7 weeks as one of 8+ NEEDS_HUMAN findings nobody read, so <<MACHINE_1_ID>>'s live
+                # sessions reached <<MACHINE_2_ID>> only via the main push and showed "closed" whenever
+                # main was blocked. Machine-specific labels stay NEEDS_HUMAN (judgment-laden).
+                fw_src = os.path.join(REPO, "scripts", "launchagents", f"{label}.plist")
+                if label in fleet_wide and os.path.exists(fw_src):
+                    if not apply:
+                        would_install.append(label)
+                    else:
+                        ri, _ = sh(["bash", os.path.join(REPO, "scripts", "install-launchagents.sh"), label], timeout=180)
+                        r2, _ = sh(["bash", "-lc", f"launchctl list 2>/dev/null | grep -q {label}"])
+                        (installed if (r2 == 0 and ri == 0) else install_failed).append(label)
+                else:
+                    missing_plist.append(label)
             elif not apply:
                 would_load.append(label)
             else:
@@ -2248,12 +2482,21 @@ def check_launchd_desired_state(apply):
     # Option 3: undeclared-agent escalation (self-inbox, per-host baseline-tracked)
     try:
         host = ic.detect_machine()
-    except Exception:
+    except Exception as e:
+        LOG.debug("detect_machine failed: %s", e)
         host = ""
     undecl = _converge_undeclared_agents(loaded, declared, host, apply)
     undeclared_new = undecl.get("new", [])
-    if would_load or load_failed or missing_plist or would_reassert or reassert_failed or drift_detected or undeclared_new:
+    if would_load or load_failed or missing_plist or would_reassert or reassert_failed or drift_detected or undeclared_new or would_install or install_failed:
         detail, actions = [], []
+        if installed:
+            detail.append(f"installed {len(installed)} absent ({', '.join(installed)})")
+        if would_install:
+            detail.append(f"fleet-wide plist ABSENT {len(would_install)} ({', '.join(would_install)})")
+            actions += [f"install: bash scripts/install-launchagents.sh {l}" for l in would_install]
+        if install_failed:
+            detail.append(f"install FAILED {len(install_failed)} ({', '.join(install_failed)})")
+            actions += [f"install manually: bash scripts/install-launchagents.sh {l}" for l in install_failed]
         if healed:
             detail.append(f"reloaded {len(healed)} ({', '.join(healed)})")
         if reasserted:
@@ -2280,14 +2523,16 @@ def check_launchd_desired_state(apply):
             detail.append(f"NEW undeclared {len(undeclared_new)} ({', '.join(undeclared_new)}) — {undecl.get('note','')}")
             actions += [f"{l}: running but not in this machine's roster — declare into config/infrastructure.json, accept into docs/process/state/launchd-baseline/{host}.json, or unload + remove its plist" for l in undeclared_new]
         return {"name": name, "status": NEEDS_HUMAN, "detail": "; ".join(detail), "actions": actions}
-    if healed or reasserted:
+    if healed or reasserted or installed:
         bits = []
+        if installed:
+            bits.append(f"installed {len(installed)} absent ({', '.join(installed)})")
         if healed:
             bits.append(f"reloaded {len(healed)} ({', '.join(healed)})")
         if reasserted:
             bits.append(f"reasserted {len(reasserted)} drifted ({', '.join(reasserted)})")
         return {"name": name, "status": HEALED, "detail": "; ".join(bits),
-                "actions": [f"reloaded {l}" for l in healed] + [f"reasserted {l}" for l in reasserted]}
+                "actions": [f"installed {l}" for l in installed] + [f"reloaded {l}" for l in healed] + [f"reasserted {l}" for l in reasserted]}
     return {"name": name, "status": OK,
             "detail": f"all {len(declared)} declared agents loaded + content-current; undeclared: {undecl.get('note','n/a')}",
             "actions": []}
@@ -2295,6 +2540,18 @@ def check_launchd_desired_state(apply):
 
 # Our launchd namespace. Apple's labels fall outside it, which is the whole point.
 OUR_LABEL_PREFIXES = ("ant.", "antb.", "<<MACHINE_2_USER>>.", "ai.metis.", "ai.openclaw.", "com.metis.")
+# Exit codes a scheduled job returns ON PURPOSE to signal a finding it already reports
+# itself; check_launchd_job_failing skips them, plus 75 (EX_TEMPFAIL, "deferred, retry
+# next tick") for every job. Only codes distinct from a crash belong here: Python's
+# uncaught exception is 1, so an exempted 1 would hide real crashes. A job that signals
+# with 1 should move to its own code first. (2026-11-08: these made the finding
+# permanent noise, which is why a list of 15 "failing" jobs sat unread for weeks.)
+DESIGNED_EXITS = {
+    "ant.example-deleg-monitor": {3},          # open delegations (monitor-example-delegations.py)
+    "ant.fleet-offload-pulse": {2},           # lane-mix drift verdict (fleet-offload-monitor.py)
+    "ant.fleet-offload-weekly": {2},
+    "ant.tailscale-version-currency": {3},    # devices behind; alerts Discord itself
+}
 
 
 def _launchd_keepalive(label):
@@ -2352,7 +2609,8 @@ def check_launchd_job_failing(apply):
             sys.path.insert(0, _lib)
         from lib import infra_config as ic
         declared = set(ic.launch_agents())
-    except Exception:
+    except Exception as e:
+        LOG.debug("launch-agent roster unavailable: %s", e)
         declared = set()      # roster is only used to label a finding, never to scope it
     _, out = sh(["bash", "-lc", "launchctl list 2>/dev/null"])
     ours, failing = 0, []
@@ -2364,16 +2622,22 @@ def check_launchd_job_failing(apply):
         status = parts[1]
         if not status.lstrip("-").isdigit() or int(status) <= 0:
             continue          # 0 = clean; negative = killed by a signal, not a failure
+        if int(status) in DESIGNED_EXITS.get(parts[-1], set()) | {75}:
+            continue          # a designed signal or a deferred skip, not a crash
         if _launchd_keepalive(parts[-1]):
             continue          # restarted forever by design; nonzero is "not yet", not "broken"
-        failing.append((parts[-1], int(status), parts[-1] in declared))
+        # "Foreign" = neither in this machine's roster nor a plist the repo ships. <<MACHINE_1_ID>>'s
+        # roster lists a fraction of what it runs, so roster-only marked every job foreign
+        # and told the reader to retire healthy <<MACHINE_1_ID>> jobs.
+        repo_plist = os.path.exists(os.path.join(REPO, "scripts", "launchagents", parts[-1] + ".plist"))
+        failing.append((parts[-1], int(status), parts[-1] in declared or repo_plist))
     if not failing:
         return {"name": name, "status": OK,
                 "detail": f"no agent of ours exiting nonzero ({ours} loaded)", "actions": []}
     failing.sort()
     return {"name": name, "status": NEEDS_HUMAN,
             "detail": "loaded but failing every run: "
-                      + ", ".join(f"{l} exit={c}{'' if d else ' [not declared here]'}"
+                      + ", ".join(f"{l} exit={c}{'' if d else ' [not in repo or roster]'}"
                                   for l, c, d in failing),
             "actions": [f"{l}: last exit {c}"
                         + ("" if d else " AND not declared for this machine — likely another "
@@ -2387,7 +2651,7 @@ def _blocker_is_real(task) -> bool:
     """A blockerOrNone that actually names a blocker.
 
     The field is REQUIRED once a task reaches in_progress and friends, so it is usually
-    the literal string "none" — but the board also holds "none — awaiting Ant" and "n/a".
+    the literal string "none" — but the board also holds "none — awaiting the owner" and "n/a".
     Matching on != "none" reports those as blocked and produced 18 false findings on the
     live board before this was tightened to a prefix test."""
     v = str(task.get("blockerOrNone") or "none").strip().lower()
@@ -2431,7 +2695,7 @@ def check_state_surface_contradictions(apply):
                   encoding="utf-8") as fh:
             blob = json.load(fh)
         tasks = blob.get("tasks", blob) if isinstance(blob, dict) else blob
-    except Exception as e:
+    except (OSError, ValueError, AttributeError, TypeError) as e:
         return {"name": name, "status": OK, "detail": f"board unreadable ({e}) — skipped", "actions": []}
 
     TERMINAL = ("done", "dropped")
@@ -2498,10 +2762,129 @@ def check_stale_hearth_ip(apply):
                         "full report: bash scripts/check-stale-<<MACHINE_1_ID>>-ip.sh"]}
 
 
+def heal_gateway_log_size(apply):
+    """The OpenClaw gateway's launchd stdout/stderr log (~/Library/Logs/openclaw/gateway.log) has
+    no rotation and reached ~1 GB by 2026-11-09, mostly a per-minute skill-rescan warning. launchd
+    opens it O_APPEND, so copy-then-truncate in place is safe: the running gateway keeps writing at
+    the new end. Over GATEWAY_LOG_MAX_MB (200): gzip it to gateway.log.1.gz (one generation kept)
+    and truncate. Lines written during the copy window can be lost; acceptable for a debug log."""
+    name = "gateway-log-size"
+    path = os.environ.get("GATEWAY_LOG_PATH", os.path.expanduser("~/Library/Logs/openclaw/gateway.log"))
+    cap = int(os.environ.get("GATEWAY_LOG_MAX_MB", "200")) * 1024 * 1024
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return {"name": name, "status": OK, "detail": "no gateway log here", "actions": []}
+    mb = size // (1024 * 1024)
+    if size <= cap:
+        return {"name": name, "status": OK, "detail": f"gateway.log {mb} MB", "actions": []}
+    if not apply:
+        return {"name": name, "status": NEEDS_HUMAN, "escalation": AGENT,
+                "detail": f"gateway.log is {mb} MB (cap {cap >> 20} MB)",
+                "actions": [f"self-heal --apply --only heal_gateway_log_size"]}
+    import gzip, shutil
+    arc = path + ".1.gz"
+    tmp = arc + ".tmp"
+    with open(path, "rb") as src, gzip.open(tmp, "wb", compresslevel=6) as dst:
+        shutil.copyfileobj(src, dst, 1024 * 1024)
+    os.replace(tmp, arc)
+    with open(path, "r+b") as f:
+        f.truncate(0)
+    return {"name": name, "status": HEALED,
+            "detail": f"gateway.log was {mb} MB; archived to {os.path.basename(arc)} "
+                      f"({os.path.getsize(arc) >> 20} MB) and truncated in place",
+            "actions": [f"archived {path} -> {arc}", "truncated"]}
+
+
+def _proc_uptime_s(pid):
+    """Seconds since `pid` started, from `ps -o etime=` ([[dd-]hh:]mm:ss); None if unknown."""
+    try:
+        out = subprocess.run(["ps", "-o", "etime=", "-p", str(pid)], capture_output=True,
+                             text=True, timeout=5).stdout.strip()
+        days, _, hms = out.rpartition("-")
+        parts = [int(x) for x in hms.split(":")]
+        while len(parts) < 3:
+            parts.insert(0, 0)
+        return int(days or 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+    except Exception:
+        return None
+
+
+def check_gateway_responsive(apply):
+    """The lane gateway (:18789) accepts connections but never answers.
+
+    Found 2026-11-08: the gateway process sat idle in kevent for ~22h with its port open,
+    so every check that asked "is 18789 open?" passed while every lane dispatch timed out
+    (eval-nightly cases all dispatched:false, morning-brief empty, autodispatch dead).
+    `launchctl kickstart -k` also hung, because the wedged process ignored SIGTERM.
+
+    Probe = two HTTP GETs 5s apart; any HTTP response at all counts as alive. Port closed
+    is not this check's business (launchd KeepAlive restarts a dead process). Heal =
+    take a short `sample` for root-causing, SIGKILL the listener, and let KeepAlive
+    restart it. A gateway that cannot answer has no in-flight runs that will complete,
+    so the kill loses nothing.
+
+    Cause (sampled 2026-11-08, same freeze 2026-11-09 12:50): Node's main thread blocks forever
+    in MessagePort::OnClose -> SiblingGroup::Disentangle -> uv_rwlock_wrlock while a worker port
+    closes; upstream openclaw/openclaw issue 181120, still open on Node 26.12. The process can
+    no longer run its SIGTERM drain, so any restart waits out launchd's 330s ExitTimeOut.
+    Run every 2 min by ant.gateway-watchdog (`--only check_gateway_responsive`); the daily run
+    alone left the 11-09 freeze dark for two hours."""
+    name = "gateway-responsive"
+    port = int(os.environ.get("OPENCLAW_GATEWAY_PORT", "18789"))
+    url = f"http://127.0.0.1:{port}/"
+    import socket as _socket, urllib.request as _rq
+
+    def _answers(timeout=10):
+        try:
+            _rq.urlopen(url, timeout=timeout)
+            return True
+        except urllib.error.HTTPError:
+            return True            # any HTTP status = the event loop is serving
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError):
+            return False
+
+    try:
+        with _socket.create_connection(("127.0.0.1", port), timeout=3):
+            pass
+    except OSError:
+        return {"name": name, "status": OK, "detail": f"no gateway listening on :{port} here", "actions": []}
+    if _answers() or (time.sleep(5) or _answers()):
+        return {"name": name, "status": OK, "detail": f"gateway :{port} answering", "actions": []}
+
+    rc, pids = sh(["bash", "-lc", f"lsof -nP -tiTCP:{port} -sTCP:LISTEN 2>/dev/null"])
+    pid = (pids.split() or [""])[0]
+    # A gateway that just started can bind the port seconds before it serves (startup took
+    # ~26s on 2026-11-09, with a 4.5s main-thread stall). Never kill one younger than 3 min.
+    up = _proc_uptime_s(pid) if pid.isdigit() else None
+    if up is not None and up < int(os.environ.get("GATEWAY_WATCHDOG_MIN_UPTIME", "180")):
+        return {"name": name, "status": OK, "detail": f"gateway :{port} not answering yet, but pid {pid} "
+                f"is only {up}s old (still starting)", "actions": []}
+    detail = f"gateway :{port} port open but no HTTP answer in 2 probes (pid {pid or '?'}); lanes are dark"
+    if not apply or not pid.isdigit():
+        return {"name": name, "status": NEEDS_HUMAN, "escalation": AGENT, "detail": detail,
+                "actions": [f"sample {pid} 2; kill -9 {pid} (launchd KeepAlive restarts it); "
+                            f"confirm `curl -m5 {url}` answers"]}
+    stamp = datetime.datetime.now().strftime("%Y%m%dT%H%M%S")
+    diag = os.path.expanduser(f"~/.openclaw/logs/diag/gateway-hung-{stamp}.txt")
+    os.makedirs(os.path.dirname(diag), exist_ok=True)
+    sh(["bash", "-lc", f"sample {pid} 2 -file {diag} >/dev/null 2>&1"])
+    sh(["bash", "-lc", f"kill -9 {pid}"])
+    for _ in range(18):
+        time.sleep(5)
+        if _answers(timeout=5):
+            return {"name": name, "status": HEALED,
+                    "detail": f"{detail}; SIGKILLed, KeepAlive restarted it, answering again (sample: {diag})",
+                    "actions": [f"killed {pid}", f"stack sample saved to {diag}"]}
+    return {"name": name, "status": NEEDS_HUMAN, "escalation": AGENT,
+            "detail": f"{detail}; SIGKILLed {pid} but still no answer after 90s (sample: {diag})",
+            "actions": ["launchctl list | grep ai.openclaw.gateway; check /tmp/openclaw/openclaw-<date>.log"]}
+
+
 HEALS = [heal_symlinks, heal_hook_exec, check_hook_wiring, check_mirror_drift, check_docindex_drift, check_stray_git,
          check_stale_hearth_ip,
-         heal_pace_governor_agent,
-         heal_merge_drivers, check_gitsync_drift, check_artifact_integrity, check_memory_corpus_health, check_memory_index_pressure, heal_autosync, heal_poller, heal_relay_poller, heal_drain_clone_sync_wedge, heal_tag_intake, check_launchd_desired_state, check_launchd_job_failing, check_state_surface_contradictions, check_lane_bloat,
+         heal_pace_governor_agent, check_pace_dispatch_stalls,
+         heal_merge_drivers, check_gitsync_drift, check_artifact_integrity, check_memory_corpus_health, check_memory_index_pressure, heal_autosync, heal_poller, heal_relay_poller, heal_drain_clone_sync_wedge, heal_drain_wip_reland, heal_tag_intake, check_launchd_desired_state, check_launchd_job_failing, check_gateway_responsive, heal_gateway_log_size, check_state_surface_contradictions, check_lane_bloat,
          check_memory_pressure,
          heal_stale_tmux_sessions, heal_ollama_allowlist,
          heal_lease_reap, heal_reconcile_safe, heal_task_counter, check_lease_invariants, check_taskstate_drift,
@@ -2513,7 +2896,7 @@ HEALS = [heal_symlinks, heal_hook_exec, check_hook_wiring, check_mirror_drift, c
 
 def _machine_matches(target):
     """True if THIS machine is `target` — the gate behind a check's optional `only_on`.
-    Mirrors the `on_hearth = user=='Ant' or '<<MACHINE_1_ID>>' in host` idiom the Python meters use.
+    Mirrors the `on_hearth = user=='the owner' or '<<MACHINE_1_ID>>' in host` idiom the Python meters use.
     A <<MACHINE_1_ID>>-only check (<<MACHINE_1_ID>> services, the local cockpit, the local AI endpoints) fired
     on every fleet node — the Air (role=mobile) genuinely fails them because those services
     aren't there, which ledgered false fires and drove the #298 over-mint. `only_on` lets a
@@ -2527,7 +2910,7 @@ def _machine_matches(target):
     user = os.environ.get("USER") or ""
     host = (_socket.gethostname() or "").lower()
     if t in ("<<MACHINE_1_ID>>", "<<MACHINE_1_ID>>"):
-        return user == "Ant" or "<<MACHINE_1_ID>>" in host
+        return user == "the owner" or "<<MACHINE_1_ID>>" in host
     return True  # unknown machine token → fail-open, never a silent blind spot
 
 
@@ -2540,20 +2923,32 @@ def _make_command_check(spec):
     timeout = int(spec.get("timeout", 60))
     only_on = spec.get("only_on")
 
+    def _run(cmd):
+        # `bash -l` sources /etc/profile, whose path_helper rebuilds PATH with system dirs
+        # first, so a bare `python3` became the pytest-less Command Line Tools interpreter on
+        # <<MACHINE_2_ID>> and every pytest-backed check failed daily as a fake regression (#15818).
+        # Keep -l for the profile's other env, then restore the harness PATH (self-heal.sh
+        # exports a Homebrew-first one) before the check runs.
+        harness_path = os.environ.get("PATH", "")
+        if not harness_path:
+            return sh(["bash", "-lc", cmd], timeout=timeout)
+        return sh(["bash", "-lc", f'export PATH={shlex.quote(harness_path)}\n{cmd}'],
+                  timeout=timeout)
+
     def _check(apply):
         if only_on and not _machine_matches(only_on):
             return {"name": spec["name"], "status": OK,
                     "detail": f"{spec['name']} skipped — runs only on {only_on}; this machine is not it",
                     "actions": []}
-        rc, out = sh(["bash", "-lc", spec["cmd"]], timeout=timeout)
+        rc, out = _run(spec["cmd"])
         if rc == ok_exit:
             return {"name": spec["name"], "status": OK,
                     "detail": spec.get("ok_detail", f"{spec['name']} ok"), "actions": []}
         ref = f" (regresses {spec['bug_ref']})" if spec.get("bug_ref") else ""
         # Optional declarative self-heal: in apply mode, run heal_cmd and re-check.
         if apply and spec.get("heal_cmd"):
-            sh(["bash", "-lc", spec["heal_cmd"]], timeout=timeout)
-            rc2, _ = sh(["bash", "-lc", spec["cmd"]], timeout=timeout)
+            _run(spec["heal_cmd"])
+            rc2, _ = _run(spec["cmd"])
             if rc2 == ok_exit:
                 return {"name": spec["name"], "status": HEALED,
                         "detail": spec.get("fail_detail", spec["name"]) + ref + " — auto-healed",
@@ -2570,7 +2965,8 @@ def _make_command_check(spec):
 def load_command_checks():
     try:
         specs = json.load(open(HEALTH_CHECKS_FILE)).get("checks", [])
-    except Exception:
+    except (OSError, ValueError, AttributeError) as e:
+        LOG.debug("health-checks registry unreadable: %s", e)
         return []
     out = []
     for s in specs:
@@ -2591,6 +2987,7 @@ def run_check(fn, apply):
         r.setdefault("actions", [])
         return r
     except Exception as e:
+        LOG.error("check errored: %s", e, exc_info=True)
         return {"name": getattr(fn, "__name__", "unknown-check"), "status": NEEDS_HUMAN,
                 "detail": f"CHECK ERRORED: {e}", "escalation": AGENT,
                 "actions": ["a broken check is a blind spot — fix the check fn/spec"]}
@@ -2610,7 +3007,7 @@ def _load_gate_log(hours=24):
         try:
             r = json.loads(line)
             ts = datetime.datetime.fromisoformat(r.get("ts", ""))
-        except Exception:
+        except (ValueError, TypeError, AttributeError):
             continue
         if ts >= cutoff:
             out.append(r)
@@ -2719,7 +3116,7 @@ def meter_inbox_quality(recs):
         d = json.load(open(tasks_path))
         ts = d.get("tasks", d)
         ts = list(ts.values()) if isinstance(ts, dict) else ts
-    except Exception as e:
+    except (OSError, ValueError, AttributeError) as e:
         return {**skip, "detail": f"task store unreadable — skipped ({e})"}
     thin = []
     for t in ts:
@@ -2817,7 +3214,7 @@ def meter_curator_format(recs):
             for line in f.readlines()[-4000:]:
                 if "Arbiter returned invalid JSON" in line or "Arbiter returned no JSON object" in line:
                     bad.append(line.strip()[:160])
-    except Exception as e:
+    except OSError as e:
         return {**skip, "detail": f"queue-runner log unreadable — skipped ({e})"}
     status = ALERT if bad else PASS
     return {"name": "arbiter-format", "status": status, "score": 0 if bad else 1,
@@ -2852,7 +3249,7 @@ def meter_headless_model_pin(recs):
             try:
                 with open(real, errors="replace") as f:
                     lines = f.readlines()
-            except Exception:
+            except OSError:
                 continue
             # comment lines don't count as invocations (metis-status documents
             # the scheduled `claude -p` jobs in comments/strings without calling one);
@@ -2912,7 +3309,7 @@ def meter_daily_log_budget(recs):
 
 def meter_evergreen_pulse(recs):
     """Evergreen cadence pulses (#712): ops/personal are judged on health-pulse
-    freshness (weekly/monthly re-assessment), never percent-completion — Ant's
+    freshness (weekly/monthly re-assessment), never percent-completion — the owner's
     2026-06-13 decision. The re-assessment itself is judgment (milestone fill is
     never auto-derived, per project-progress-contract §7), so this is detective
     only: ALERT names catchments whose pulse is due/overdue/unscheduled; the fix
@@ -2928,7 +3325,7 @@ def meter_evergreen_pulse(recs):
         from lib.progress import pulse_state
         with open(os.path.join(REPO, "docs/process/state/projects.json"), encoding="utf-8") as f:
             projs = json.load(f)["projects"]
-    except Exception as e:
+    except (ImportError, OSError, ValueError, KeyError, TypeError) as e:
         return {"name": "evergreen-pulse", "status": ALERT, "score": 0, "firing_economics_exempt": True,
                 "threshold": "every evergreen catchment pulsed within its cadence window",
                 "detail": f"cannot evaluate: {e}", "samples": []}
@@ -2963,13 +3360,14 @@ def meter_whisper_stt(recs):
     import socket as _socket
     user = os.environ.get("USER") or ""
     host = (_socket.gethostname() or "").lower()
-    on_hearth = user == "Ant" or "<<MACHINE_1_ID>>" in host
+    on_hearth = user == "the owner" or "<<MACHINE_1_ID>>" in host
     try:
         _lib = os.path.join(REPO, "scripts")
         if _lib not in sys.path:
             sys.path.insert(0, _lib)
         from lib.network import HEARTH_IP as _hip
-    except Exception:
+    except ImportError as e:
+        LOG.debug("lib.network unavailable, using HEARTH_IP fallback: %s", e)
         _hip = os.environ.get("HEARTH_IP") or "<<MACHINE_1_TAILSCALE_IP>>"
     url = os.environ.get("WHISPER_STT_HEALTH_URL") or (
         "http://127.0.0.1:3762/" if on_hearth else f"http://{_hip}:3749/stt/"
@@ -2977,7 +3375,7 @@ def meter_whisper_stt(recs):
     try:
         _rq.urlopen(url, timeout=5)
         up = True
-    except Exception as e:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError) as e:
         up = getattr(e, "code", None) is not None
     if not up and on_hearth:
         subprocess.run(["launchctl", "kickstart", "-k",
@@ -3006,7 +3404,7 @@ def meter_kokoro_tts(recs):
     import socket as _socket
     user = os.environ.get("USER") or ""
     host = (_socket.gethostname() or "").lower()
-    on_hearth = user == "Ant" or "<<MACHINE_1_ID>>" in host
+    on_hearth = user == "the owner" or "<<MACHINE_1_ID>>" in host
     url = os.environ.get("KOKORO_TTS_HEALTH_URL") or (
         "http://127.0.0.1:3763/" if on_hearth
         else "https://<<MACHINE_1_ID>>.<<TAILNET_DOMAIN>>/api/voice/tts"
@@ -3014,7 +3412,7 @@ def meter_kokoro_tts(recs):
     try:
         _rq.urlopen(url, timeout=5)
         up = True
-    except Exception as e:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError) as e:
         up = getattr(e, "code", None) is not None
     if not up and on_hearth:
         subprocess.run(["launchctl", "kickstart", "-k",
@@ -3033,7 +3431,7 @@ def meter_kokoro_tts(recs):
 def meter_web_brain_reachable(recs):
     """Web Metis assistant never-down health (#581).
 
-    Ant runs everything through the metis-command web assistant while traveling;
+    the owner runs everything through the metis-command web assistant while traveling;
     it must never go dark. The route now falls through a reliability-first ladder
     (Claude -> Codex -> local MLX/gateway), so the brain is DARK only when the app
     itself is down OR *every* rung is unavailable. This is a free reachability
@@ -3045,7 +3443,7 @@ def meter_web_brain_reachable(recs):
     import socket as _socket
     user = os.environ.get("USER") or ""
     host = (_socket.gethostname() or "").lower()
-    on_hearth = user == "Ant" or "<<MACHINE_1_ID>>" in host
+    on_hearth = user == "the owner" or "<<MACHINE_1_ID>>" in host
     if not on_hearth:
         return {"name": "web-brain-reachable", "status": PASS, "score": 1,
                 "threshold": "<<MACHINE_1_ID>>-only meter (brain surface lives on <<MACHINE_1_ID>>)",
@@ -3054,13 +3452,13 @@ def meter_web_brain_reachable(recs):
     def _up(url, timeout=4):
         try:
             _rq.urlopen(url, timeout=timeout); return True
-        except Exception as e:
+        except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError, ValueError) as e:
             return getattr(e, "code", None) is not None  # any HTTP response = up
     def _port_open(port, timeout=3):
         try:
             with _socket.create_connection(("127.0.0.1", port), timeout=timeout):
                 return True
-        except Exception:
+        except OSError:
             return False
 
     app_up = _up(f"http://127.0.0.1:{os.environ.get('MC_PORT','3747')}/")
@@ -3071,11 +3469,12 @@ def meter_web_brain_reachable(recs):
         out = subprocess.run([sys.executable, os.path.join(REPO, "scripts/lib/claude_budget.py")],
                              capture_output=True, text=True, timeout=8).stdout
         claude_5h = json.loads(out).get("5h")
-    except Exception:
+    except (subprocess.SubprocessError, OSError, ValueError, AttributeError, TypeError) as e:
+        LOG.debug("claude_budget read failed: %s", e)
         claude_5h = None
     min5h = int(os.environ.get("METIS_MIN_5H_PCT", "8"))
     claude_rung = (claude_5h is None) or (isinstance(claude_5h, (int, float)) and claude_5h >= min5h)
-    gateway_up = _port_open(18789)
+    gateway_up = _up("http://127.0.0.1:18789/", timeout=8)  # port-open passed a hung gateway (2026-11-08)
     mlx_up = _up("http://127.0.0.1:8081/v1/models")
     rungs_up = [n for n, ok in (("claude", claude_rung), ("gateway", gateway_up), ("mlx", mlx_up)) if ok]
 
@@ -3120,12 +3519,12 @@ def meter_dispatch_error_rate(recs):
             for line in fh:
                 try:
                     r = json.loads(line)
-                except Exception:
+                except ValueError:
                     continue
                 ts = r.get("ts") or ""
                 try:
                     when = datetime.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%S%z")
-                except Exception:
+                except (ValueError, TypeError):
                     continue
                 if when < cutoff:
                     continue
@@ -3134,7 +3533,7 @@ def meter_dispatch_error_rate(recs):
                 if status != "ok":
                     errors += 1
                     err_kinds[status] = err_kinds.get(status, 0) + 1
-    except Exception as e:  # unreadable ledger is itself worth surfacing, softly
+    except (OSError, ValueError, AttributeError, TypeError) as e:  # unreadable ledger is itself worth surfacing, softly
         return {"name": "dispatch-error-rate", "status": PASS, "score": 1,
                 "threshold": "trailing-24h error rate <= 50% (floor: 6 dispatches)",
                 "detail": f"ledger unreadable: {e}", "samples": []}
@@ -3228,7 +3627,7 @@ def meter_front_door_phone_path(recs):
     """Front-door phone-path regression probe (#527).
 
     The access-token gate regressed TWICE after being 'fixed' with NOTHING exercising the
-    real phone path, so Ant found each regression himself ('i thought we fixed that') —
+    real phone path, so the owner found each regression himself ('i thought we fixed that') —
     each one a wasted mobile round-trip that erodes trust in done-claims. This synthetically
     walks the path a phone actually takes and alerts BEFORE he hits it:
 
@@ -3248,7 +3647,7 @@ def meter_front_door_phone_path(recs):
     import socket as _socket
     user = os.environ.get("USER") or ""
     host = (_socket.gethostname() or "").lower()
-    if not (user == "Ant" or "<<MACHINE_1_ID>>" in host):
+    if not (user == "the owner" or "<<MACHINE_1_ID>>" in host):
         return {"name": "front-door-phone-path", "status": PASS, "score": 1,
                 "threshold": "<<MACHINE_1_ID>>-only meter (front door lives on <<MACHINE_1_ID>>)",
                 "detail": "skipped on <<MACHINE_2_ID>>", "samples": []}
@@ -3264,7 +3663,7 @@ def meter_front_door_phone_path(recs):
             fails.append(f"vouch/gate: {msg[:140]}")
         else:
             samples.append("door vouches (200 no-cookie), gate active, upstreams closed")
-    except Exception as e:
+    except (subprocess.SubprocessError, OSError) as e:
         fails.append(f"vouch/gate probe error: {e}")
 
     # 2. Config canary: the vouch header injection is still in the Caddyfile.
@@ -3274,7 +3673,7 @@ def meter_front_door_phone_path(recs):
                 fails.append("Caddyfile no longer injects x-metis-front-door — vouch mechanism removed")
             else:
                 samples.append("Caddyfile vouch header present")
-    except Exception as e:
+    except OSError as e:
         fails.append(f"Caddyfile canary error: {e}")
 
     # 3. Preview door :3750 answers (Caddy route up; any HTTP code beats a dead port).
@@ -3290,7 +3689,8 @@ def meter_front_door_phone_path(recs):
     try:
         with open(os.path.join(REPO, "docs/process/service-endpoints.json")) as f:
             tailnet_host = json.load(f)["machines"]["<<MACHINE_1_ID>>"]["tailnetHost"]
-    except Exception:
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        LOG.debug("tailnet host lookup failed, using default: %s", e)
         tailnet_host = "<<MACHINE_1_ID>>.<<TAILNET_DOMAIN>>"
     try:
         out = subprocess.run(
@@ -3301,7 +3701,7 @@ def meter_front_door_phone_path(recs):
             fails.append(f"preview door :3750 unreachable (curl code {out or 'none'})")
         else:
             samples.append(f"preview door :3750 answers ({out})")
-    except Exception as e:
+    except (subprocess.SubprocessError, OSError) as e:
         fails.append(f"preview door probe error: {e}")
 
     status = ALERT if fails else PASS
@@ -3334,7 +3734,7 @@ def meter_trading_health(recs):
 
     user = os.environ.get("USER") or ""
     host = (_socket.gethostname() or "").lower()
-    on_hearth = user == "Ant" or "<<MACHINE_1_ID>>" in host
+    on_hearth = user == "the owner" or "<<MACHINE_1_ID>>" in host
     if not on_hearth:
         return {"name": "trading-health", "status": PASS, "score": 1,
                 "threshold": "brain runs on <<MACHINE_1_ID>>; not checked off-host",
@@ -3354,7 +3754,7 @@ def meter_trading_health(recs):
             age = _time.time() - captured
             if age >= 2 * max_age_s:
                 problems.append(f"RH snapshot DEAD ({age/60:.0f}m old; hands job likely dead)")
-        except Exception as e:
+        except (OSError, ValueError, TypeError, AttributeError) as e:
             problems.append(f"RH snapshot unreadable ({e!r})")
 
     # Kill switch engaged: surface it (the fail-closed reader lives in port.py).
@@ -3362,7 +3762,7 @@ def meter_trading_health(recs):
         try:
             if _json.load(open(kill_path)).get("engaged"):
                 problems.append("kill switch ENGAGED (order placement blocked)")
-        except Exception:
+        except (OSError, ValueError, TypeError, AttributeError):
             problems.append("kill switch latch unreadable (fails closed -> blocked)")
 
     # Brain liveness: the scheduled brain (weekdays 13:15 PT) stamps a heartbeat on
@@ -3377,7 +3777,7 @@ def meter_trading_health(recs):
             beat_age = _time.time() - float(_json.load(open(hb_path)).get("ts", 0))
             if beat_age >= 26 * 3600:
                 problems.append(f"brain heartbeat STALE ({beat_age/3600:.0f}h; missed today's scheduled emit)")
-        except Exception as e:
+        except (OSError, ValueError, TypeError, AttributeError) as e:
             problems.append(f"brain heartbeat unreadable ({e!r})")
 
     status = ALERT if problems else PASS
@@ -3414,13 +3814,13 @@ def _self_hosted_workflow_names(repo=None):
     wf_dir = os.path.join(repo or REPO, ".github", "workflows")
     try:
         files = glob.glob(os.path.join(wf_dir, "*.yml")) + glob.glob(os.path.join(wf_dir, "*.yaml"))
-    except Exception:
+    except OSError:
         return names
     for path in files:
         try:
             with open(path, encoding="utf-8") as fh:
                 text = fh.read()
-        except Exception:
+        except (OSError, ValueError):
             continue
         m = re.search(r'(?m)^name:\s*(.+?)\s*$', text)
         if not m:
@@ -3449,7 +3849,7 @@ def meter_github_actions_budget(recs):
          billable min/run (GitHub bills each job a 1-min minimum). Approximate
          by design — a warn signal, not an invoice.
 
-    Agent-tier (passive worklist, no phone push) per Ant's 2026-07-20 call.
+    Agent-tier (passive worklist, no phone push) per the owner's 2026-07-20 call.
     """
     import subprocess as _sp
     import datetime as _dt
@@ -3470,8 +3870,8 @@ def meter_github_actions_budget(recs):
             m = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?$", url)
             if m:
                 slug = m.group(1)
-        except Exception:
-            pass
+        except (subprocess.SubprocessError, OSError) as e:
+            LOG.debug("git origin lookup failed: %s", e)
     if not slug:
         return _pass("no origin remote resolvable — GHA budget not checked")
 
@@ -3492,7 +3892,7 @@ def meter_github_actions_budget(recs):
         if out.returncode != 0:
             return _pass(f"gh run list failed (rc={out.returncode}) — budget not checked")
         runs = json.loads(out.stdout or "[]")
-    except Exception as e:
+    except (subprocess.SubprocessError, OSError, ValueError) as e:
         return _pass(f"gh unavailable ({type(e).__name__}) — budget not checked")
 
     # 1. hard-block signature on the newest completed run.
@@ -3501,7 +3901,7 @@ def meter_github_actions_budget(recs):
     def _parse(ts):
         try:
             return _dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        except Exception:
+        except (ValueError, TypeError, AttributeError):
             return None
     completed.sort(key=lambda r: r.get("updatedAt") or "", reverse=True)
     if completed:
@@ -3544,7 +3944,7 @@ def meter_github_actions_budget(recs):
 
 
 def meter_limits_trend(recs):
-    """Projected-exhaustion watch over the usage-history log (#860, Ant 2026-07-21).
+    """Projected-exhaustion watch over the usage-history log (#860, the owner 2026-07-21).
 
     limits-sampler.py snapshots every tracked limit hourly into limits.db with a
     normalised headroom-remaining %. This meter fits a trend to each limit's recent
@@ -3553,7 +3953,7 @@ def meter_limits_trend(recs):
     87% mid-month with no warning). Uses scripts/lib/limits_history.py, the SAME
     projection the Limits panel shows, so the alert and the UI agree.
 
-    PASSIVE (agent worklist, no phone push) per Ant's explicit 2026-07-21 call.
+    PASSIVE (agent worklist, no phone push) per the owner's explicit 2026-07-21 call.
     Fails SOFT to PASS when the sampler hasn't accumulated enough points yet, so a
     cold DB never false-alarms.
     """
@@ -3626,7 +4026,7 @@ def meter_loop_contracts(recs):
     import socket as _socket
     user = os.environ.get("USER") or ""
     host = (_socket.gethostname() or "").lower()
-    if not (user == "Ant" or "<<MACHINE_1_ID>>" in host):
+    if not (user == "the owner" or "<<MACHINE_1_ID>>" in host):
         return _pass("<<MACHINE_1_ID>>-only monitor (all declared loop outputs converge on <<MACHINE_1_ID>>) — skipped")
 
     try:
@@ -3682,13 +4082,15 @@ def _publish_fleet_summary(result):
         try:  # shared canonical fleet naming (<<MACHINE_1_ID>>/<<MACHINE_2_ID>>/air), same as fleet-inbox/-sessions
             from lib import fleet_host as _fh
             host = (_fh.machine_name() or "").lower()
-        except Exception:
+        except Exception as e:
+            LOG.debug("fleet_host lookup failed: %s", e)
             host = ""
         if not host:
             try:
                 from lib import infra_config as _ic
                 host = (_ic.detect_machine() or "").lower()
-            except Exception:
+            except Exception as e:
+                LOG.debug("infra_config machine lookup failed: %s", e)
                 host = ""
         if not host:
             import socket as _socket
@@ -3715,8 +4117,8 @@ def _publish_fleet_summary(result):
             json.dump(summary, _f, indent=2, sort_keys=True)
             _f.write("\n")
         os.replace(tmp, p)
-    except Exception:
-        pass
+    except Exception as e:
+        LOG.warning("fleet summary publish failed: %s", e)
 
 
 def _finding_hash(name, actions):
@@ -3740,7 +4142,7 @@ def _default_dispatcher(lane, message, work_type, timeout=480):
         if r.returncode == 0:
             return True, (r.stdout or "").strip()[:400]
         return False, f"dispatch exit {r.returncode}: {((r.stderr or r.stdout) or '').strip()[:200]}"
-    except Exception as e:
+    except (subprocess.SubprocessError, OSError) as e:
         return False, str(e)
 
 
@@ -3758,7 +4160,8 @@ def autodispatch_worklist(items, apply, dispatcher=None):
     dispatcher = dispatcher or _default_dispatcher
     try:
         ledger = json.load(open(DISPATCH_LEDGER))
-    except Exception:
+    except (OSError, ValueError) as e:
+        LOG.debug("dispatch ledger unreadable, starting empty: %s", e)
         ledger = {}
     report = []
     for it in items:
@@ -3794,8 +4197,8 @@ def autodispatch_worklist(items, apply, dispatcher=None):
         try:
             os.makedirs(os.path.dirname(DISPATCH_LEDGER), exist_ok=True)
             json.dump(ledger, open(DISPATCH_LEDGER, "w"), indent=2)
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError) as e:
+            LOG.warning("dispatch ledger not persisted: %s", e)
     return report
 
 
@@ -3807,7 +4210,8 @@ def _open_mint_tasks_by_class(tasks_path=None):
     out = {}
     try:
         data = json.load(open(tasks_path or TASKS_JSON))
-    except Exception:
+    except (OSError, ValueError) as e:
+        LOG.debug("tasks.json unreadable: %s", e)
         return out
     prefix = "self-heal-auto-mint:"
     for t in data.get("tasks", []):
@@ -3848,7 +4252,8 @@ def sync_worklist(agent_findings, apply, tasks_path=None):
     """
     try:
         blob = json.load(open(WORKLIST))
-    except Exception:
+    except (OSError, ValueError) as e:
+        LOG.debug("worklist unreadable, starting empty: %s", e)
         blob = {}
     existing = {e["key"]: e for e in blob.get("items", [])}
     ledger = blob.get("resolved_ledger", {})  # key -> {resolved_count, reappearances, last_resolved}
@@ -3908,8 +4313,8 @@ def sync_worklist(agent_findings, apply, tasks_path=None):
             os.makedirs(os.path.dirname(WORKLIST), exist_ok=True)
             json.dump({"updatedAt": now, "items": items, "resolved_ledger": ledger},
                       open(WORKLIST, "w"), indent=2)
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError) as e:
+            LOG.warning("worklist not persisted: %s", e)
     return items, cleared
 
 
@@ -3918,7 +4323,8 @@ def sync_worklist(agent_findings, apply, tasks_path=None):
 def _load_firing_ledger(path=None):
     try:
         return json.load(open(path or FIRING_LEDGER))
-    except Exception:
+    except (OSError, ValueError) as e:
+        LOG.debug("firing ledger unreadable: %s", e)
         return {}
 
 
@@ -3938,7 +4344,8 @@ def _existing_open_mint_task(class_name, tasks_path=None):
     marker = f"self-heal-auto-mint:{class_name}"
     try:
         data = json.load(open(tasks_path or TASKS_JSON))
-    except Exception:
+    except (OSError, ValueError) as e:
+        LOG.debug("tasks.json unreadable: %s", e)
         return None
     for t in data.get("tasks", []):
         if (t.get("origin") == "system"
@@ -3991,9 +4398,17 @@ def _mint_governed_task(class_name, entries, tasks_path=None, alloc_id_fn=None, 
                f"{FIRING_THRESHOLD}x threshold. A self-heal that keeps re-firing is treating a "
                f"symptom repeatedly instead of the underlying cause being fixed once. Firing "
                f"history:\n{history}")
+        # `how` carries one summary line, not the list: repeated identical detail lines made
+        # every minted task read as oversized to smith_size_gate (long brief) and the pace
+        # governor's --skip-unplanned-large held a one-run investigation (14370). Full list
+        # stays in `why`.
+        first_ts = (entries[0] if entries else {}).get("ts", "?")
+        last = entries[-1] if entries else {}
         how = (f"Investigate the ROOT CAUSE of why '{class_name}' keeps firing in scripts/self-heal.py "
                f"(not just the individual instances the heal already handles) and fix it so the class "
-               f"stops recurring. Do not silence/suppress the check itself. Firing history:\n{history}")
+               f"stops recurring. Do not silence/suppress the check itself. Fired {n}x, first "
+               f"{first_ts}, last {last.get('ts', '?')}; latest detail: "
+               f"{(last.get('detail') or '(no detail)')[:200]} (full history in why).")
         patch = {
             "taskId": task_id, "title": title, "priority": "P3", "state": "queued",
             "owner": "either", "project": "ops", "area": "OpenClaw Infrastructure",
@@ -4006,6 +4421,7 @@ def _mint_governed_task(class_name, entries, tasks_path=None, alloc_id_fn=None, 
             return {"class": class_name, "action": "mint-failed", "reason": (out or "")[:300]}
         return {"class": class_name, "action": "minted", "taskId": task_id, "reason": (out or "").strip()[:160]}
     except Exception as e:
+        LOG.error("mint failed: %s", e, exc_info=True)
         return {"class": class_name, "action": "mint-failed", "reason": f"{type(e).__name__}: {e}"}
 
 
@@ -4061,6 +4477,7 @@ def track_self_heal_economics(heals, meters, apply, tasks_path=None, ledger_path
             _save_firing_ledger(ledger, ledger_path)
         return minted
     except Exception as e:
+        LOG.error("self-heal economics tracking failed: %s", e, exc_info=True)
         return [{"class": "self-heal-economics", "action": "error", "reason": f"{type(e).__name__}: {e}"}]
 
 
@@ -4089,7 +4506,8 @@ def _existing_open_pulse_task(slug, tasks_path=None):
     marker = f"evergreen-pulse-mint:{slug}"
     try:
         data = json.load(open(tasks_path or TASKS_JSON))
-    except Exception:
+    except (OSError, ValueError) as e:
+        LOG.debug("tasks.json unreadable: %s", e)
         return None
     for t in data.get("tasks", []):
         if (t.get("origin") == "system"
@@ -4146,6 +4564,7 @@ def _mint_pulse_task(slug, pu, tasks_path=None, alloc_id_fn=None, create_task_fn
         return {"class": f"evergreen-pulse:{slug}", "action": "minted", "taskId": task_id,
                 "reason": (out or "").strip()[:160]}
     except Exception as e:
+        LOG.error("evergreen-pulse mint failed: %s", e, exc_info=True)
         return {"class": f"evergreen-pulse:{slug}", "action": "mint-failed", "reason": f"{type(e).__name__}: {e}"}
 
 
@@ -4175,6 +4594,7 @@ def track_evergreen_pulse_tasks(meters, apply, tasks_path=None, projects_path=No
                 minted.append(_mint_pulse_task(p.get("slug"), pu, tasks_path, alloc_id_fn, create_task_fn))
         return minted
     except Exception as e:
+        LOG.error("evergreen-pulse tracking failed: %s", e, exc_info=True)
         return [{"class": "evergreen-pulse-mint", "action": "error", "reason": f"{type(e).__name__}: {e}"}]
 
 
@@ -4194,7 +4614,7 @@ DROPPABLE_DUP_STATES = {"queued", "open", "inbox"}
 def _tnum(tid):
     try:
         return int(re.sub(r"\D", "", tid or "") or "0")
-    except Exception:
+    except (ValueError, TypeError):
         return 0
 
 
@@ -4216,7 +4636,7 @@ def dedupe_auto_mint_tasks(apply, tasks_path=None, drop_fn=None):
         return []
     try:
         data = json.load(open(tasks_path or TASKS_JSON))
-    except Exception as e:
+    except (OSError, ValueError) as e:
         return [{"action": "error", "reason": f"{type(e).__name__}: {e}"}]
     groups = {}
     for t in data.get("tasks", []):
@@ -4281,8 +4701,22 @@ def main():
     ap.add_argument("--apply", action="store_true", help="perform safe auto-heals")
     ap.add_argument("--dry-run", action="store_true", help="report only (default)")
     ap.add_argument("--json", action="store_true", help="machine-readable JSON only")
+    ap.add_argument("--only", default="", help="comma-separated check function names; run just those "
+                    "(no meters, report or pings) and print their results as JSON. Used by the "
+                    "2-minute gateway watchdog (ant.gateway-watchdog).")
     args = ap.parse_args()
     apply = args.apply and not args.dry_run
+
+    if args.only:
+        want = {n.strip() for n in args.only.split(",") if n.strip()}
+        fns = [fn for fn in HEALS if fn.__name__ in want]
+        missing = want - {fn.__name__ for fn in fns}
+        if missing:
+            print(f"unknown check(s): {', '.join(sorted(missing))}", file=sys.stderr)
+            sys.exit(2)
+        res = [run_check(fn, apply) for fn in fns]
+        print(json.dumps(res))
+        sys.exit(1 if any(r["status"] == NEEDS_HUMAN for r in res) else 0)
 
     heals = [run_check(fn, apply) for fn in HEALS + load_command_checks()]
     recs = _load_gate_log(24)
@@ -4298,8 +4732,8 @@ def main():
             sys.path.insert(0, _gov)
         import governor as _governor  # noqa
         _governor.snapshot()
-    except Exception:
-        pass
+    except Exception as e:
+        LOG.warning("governor snapshot failed: %s", e)
 
     # #995 F4 runtime supervisor DRY-RUN tick (ADVISORY, observer-only). Piggybacked here rather
     # than added as an 80th launchd agent (the sprawl the supervisor exists to tame). It executes
@@ -4314,8 +4748,8 @@ def main():
         _supervisor = _ilu2.module_from_spec(_spec)
         _spec.loader.exec_module(_supervisor)
         _supervisor.tick()
-    except Exception:
-        pass
+    except Exception as e:
+        LOG.warning("supervisor tick failed: %s", e)
 
     healed = [h for h in heals if h["status"] == HEALED]
     # Findings that need someone to act = NEEDS_HUMAN heals + ALERT meters.
@@ -4381,7 +4815,7 @@ def main():
               f"worklist_open={len(worklist)} cleared={len(cleared)} autodispatched={ndisp} "
               f"root_cause_minted={nmint} pulse_tasks_minted={npulse} mint_dups_dropped={nddup}",
               file=sys.stderr)
-    # Exit non-zero ONLY when Ant must decide — the wrapper gates the @Ant ping on this.
+    # Exit non-zero ONLY when the owner must decide — the wrapper gates the @the owner ping on this.
     sys.exit(1 if ant_escalations else 0)
 
 

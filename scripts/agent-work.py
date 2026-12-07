@@ -109,6 +109,9 @@ def ff_base_current() -> None:
 
 
 def gh_available() -> bool:
+    # Automated callers (reconcile --fix) set this: a task id is not a GitHub issue number.
+    if os.environ.get("METIS_AGENT_WORK_NO_GH"):
+        return False
     if not shutil.which("gh"):
         return False
     return run(["gh", "auth", "status"], check=False).returncode == 0
@@ -411,6 +414,23 @@ def guard_primary_branch_switch(worktree: Path | None, no_git: bool, auto_path: 
     return auto_path
 
 
+def worktree_base() -> str:
+    """#9218: cut task worktrees from origin/main, not local HEAD. Local main on a shared
+    checkout carries other sessions' unpushed commits, which a HEAD cut drags into the task PR.
+    AGENT_WORK_WORKTREE_BASE overrides; no reachable origin/main falls back to HEAD."""
+    if os.environ.get("AGENT_WORK_WORKTREE_BASE"):
+        return os.environ["AGENT_WORK_WORKTREE_BASE"]
+    try:
+        subprocess.run(["git", "fetch", "origin", "main", "--quiet"], cwd=str(ROOT),
+                       capture_output=True, text=True, timeout=30, check=False)
+    except Exception:
+        pass
+    if git("rev-parse", "--verify", "--quiet", "origin/main", check=False).returncode == 0:
+        return "origin/main"
+    print("agent-work: origin/main unavailable; cutting worktree from local HEAD", file=sys.stderr)
+    return "HEAD"
+
+
 def create_branch_or_worktree(
     branch: str, worktree: Path | None, allow_dirty: bool, no_git: bool = False
 ) -> Path:
@@ -423,7 +443,7 @@ def create_branch_or_worktree(
         if worktree.exists() and any(worktree.iterdir()):
             raise SystemExit(f"worktree path exists and is not empty: {worktree}")
         worktree.parent.mkdir(parents=True, exist_ok=True)
-        git("worktree", "add", "-b", branch, str(worktree), "HEAD")
+        git("worktree", "add", "--no-track", "-b", branch, str(worktree), worktree_base())
         return worktree
     if dirty() and not allow_dirty:
         raise SystemExit(
@@ -1205,7 +1225,7 @@ _TAG_EXAMPLE_DELEGABLE = "example-delegable"
 def _candidate_is_delegable(c: dict) -> bool:
     """Is this task EXPLICITLY opted in to run as a Partner-seat session in the example-ops repo (which has
     no metis-os / private-repo access)? The gate is a human-set flag, never inferred from topic —
-    so metis-dependent Example-topic work is never mis-delegated to Partner-seat (Ant 2026-08-17 policy:
+    so metis-dependent Example-topic work is never mis-delegated to Partner-seat (the owner 2026-08-17 policy:
     delegate self-contained work only). Two equivalent opt-ins: delegable == "example-ops", or the
     "example-delegable" tag. Everything unflagged stays claimable by a metis session (which may
     itself run on the Example account for compute, via the pace-router — a separate path)."""
@@ -1233,6 +1253,36 @@ def _example_autodelegate(task_ids) -> None:
                            capture_output=True, timeout=180)
         except Exception:  # noqa: BLE001 — auto-delegation must never break claim-next
             pass
+
+
+HUMAN_ORIGINS = {"ant", "collab"}
+
+
+def human_vetted(task) -> bool:
+    """A person wrote this task (origin ant/collab) or a person marked it reviewed."""
+    if not isinstance(task, dict):
+        return False
+    return task.get("origin") in HUMAN_ORIGINS or bool(str(task.get("humanReviewed") or "").strip())
+
+
+_PLAN_REF = re.compile(r"docs/plans/PLAN-[\w.-]+\.md")
+
+
+def unplanned_large(task) -> bool:
+    """A task the size estimator calls oversized that links no plan doc (task 14370).
+
+    Unattended workers (the pace governor) build a task end to end in one run; a large task
+    with no approved plan is where those runs drift or stall. Reuses the smith lane's size
+    estimator (lib/smith_size_gate.py) so both unattended paths share one notion of "large".
+    Fail-open: an unknown record or an estimator error never holds work back."""
+    if not isinstance(task, dict):
+        return False
+    try:
+        from lib import smith_size_gate as _sz
+        oversized, _score, _reasons = _sz.estimate_oversize(task)
+    except Exception:
+        return False
+    return bool(oversized) and not _PLAN_REF.search(json.dumps(task))
 
 
 def cmd_claim_next(args: argparse.Namespace) -> None:
@@ -1274,6 +1324,11 @@ def cmd_claim_next(args: argparse.Namespace) -> None:
         _excl_p = {str(x).lstrip("#") for x in (getattr(args, "exclude", None) or [])}
         free = [it for it in free if str(it.get("id") or "").lstrip("#") not in _excl_p
                 and (it.get("label") or "") not in _excl_p]
+        if getattr(args, "skip_unplanned_large", False):
+            _tl = load_json(Path(__file__).resolve().parents[1] / "docs/process/state/tasks.json")
+            _by = {str(t.get("taskId") or "").lstrip("#"): t for t in (_tl.get("tasks") or [])}
+            free = [it for it in free
+                    if not unplanned_large(_by.get(str(it.get("id") or "").lstrip("#")))]
         # Preview must match the real path: hide only tasks EXPLICITLY flagged delegable (they
         # auto-delegate to Partner-seat, never claimed by a metis session). Example-topic work that isn't
         # flagged stays visible/claimable. A caller explicitly targeting a example project still
@@ -1370,6 +1425,26 @@ def cmd_claim_next(args: argparse.Namespace) -> None:
                           if str(c.get("id") or "").lstrip("#") not in _excl
                           and (c.get("label") or "") not in _excl]
 
+        # --reviewed-only (task 12495, the owner 2026-11-04): a headless skip-permissions caller
+        # (the pace governor) runs the task text as its instructions, so it takes only tasks a
+        # person wrote (origin ant/collab) or a person marked reviewed (humanReviewed set).
+        # Agent/system-minted tasks, and records with no origin, wait for review.
+        if getattr(args, "reviewed_only", False):
+            _by_id = {str(t.get("taskId") or "").lstrip("#"): t for t in tasks_list}
+            candidates = [c for c in candidates
+                          if human_vetted(_by_id.get(str(c.get("id") or "").lstrip("#")))]
+
+        # --skip-unplanned-large (task 14370): pass over oversized tasks with no linked plan;
+        # they wait for /decompose or a docs/plans/PLAN-*.md link instead of an unattended run.
+        if getattr(args, "skip_unplanned_large", False):
+            _by_id2 = {str(t.get("taskId") or "").lstrip("#"): t for t in tasks_list}
+            _held = [c for c in candidates
+                     if unplanned_large(_by_id2.get(str(c.get("id") or "").lstrip("#")))]
+            if _held:
+                print("skip-unplanned-large: held " + ", ".join(
+                    str(c.get("id") or c.get("label")) for c in _held[:10]), file=sys.stderr)
+                candidates = [c for c in candidates if c not in _held]
+
         # Pick the highest-priority free task that passes the ready check.
         # task-ready.sh: exit 0=ready, 1=blocked/not-ready, 2=maybe-done.
         # We skip exit-1 tasks (blocked prereqs / service down) and warn on exit-2
@@ -1379,7 +1454,7 @@ def cmd_claim_next(args: argparse.Namespace) -> None:
         # tag) are self-contained work meant for a Partner-seat session in the example-ops repo — collect
         # any we encounter and auto-delegate them after the lock, never claiming one here. Topic
         # alone never triggers this (metis-dependent Example work must NOT be handed to Partner-seat, who
-        # has no metis-os access — Ant 2026-08-17). Skipped unless the caller explicitly targets a
+        # has no metis-os access — the owner 2026-08-17). Skipped unless the caller explicitly targets a
         # example project (--project example-*), a deliberate opt-in.
         pf_is_example = _is_example_project_slug(pf)
         example_skipped: list = []
@@ -1773,6 +1848,30 @@ def _post_finish_progress(args: argparse.Namespace) -> None:
         pass
 
 
+def _require_live_fence(args: argparse.Namespace) -> dict[str, Any]:
+    """Refuse unless --fence-token names the current, live, non-terminal lease on the issue.
+    Read-only: a refusal leaves both the state file and git untouched."""
+    ft = getattr(args, "fence_token", None)
+    if ft is None:
+        raise SystemExit(
+            f"refusing: finish --revert on #{args.issue} needs --fence-token from your live lease"
+        )
+    ft = int(ft)
+    recs = find_records(load_json(args.state), args.issue)
+    max_token = max((int(r.get("fenceToken", 0)) for r in recs), default=0)
+    if ft < max_token:
+        raise SystemExit(f"FENCED OUT: token {ft} is stale (current is {max_token}); refusing")
+    match = [r for r in recs if int(r.get("fenceToken", -1)) == ft]
+    if not match:
+        raise SystemExit(f"FENCED OUT: no lease on #{args.issue} with fence token {ft}; refusing")
+    if not active(match[-1], utcnow()):
+        raise SystemExit(
+            f"FENCED OUT: lease token {ft} on #{args.issue} is "
+            f"'{match[-1].get('status')}' or expired; refusing"
+        )
+    return match[-1]
+
+
 def cmd_finish(args: argparse.Namespace) -> None:
     if getattr(args, "merge", False) and getattr(args, "revert", False):
         raise SystemExit("--merge and --revert are mutually exclusive")
@@ -1787,19 +1886,29 @@ def cmd_finish(args: argparse.Namespace) -> None:
         resolved_branch = records[-1]["branch"] if records else current_branch()
 
     if getattr(args, "revert", False):
+        # #13730 (audit 2026-10-28 S8): revert rewinds main with reset --hard + force push.
+        # Gate it on a live lease the caller provably holds, and default to a dry run.
+        _require_live_fence(args)
+        tags = git("tag", "--sort=-creatordate").stdout.strip().splitlines()
+        target = next(
+            (t for t in tags if t.startswith("claude-config-") or t.startswith("milestone-")),
+            None,
+        )
+        if not target:
+            recent = ", ".join(tags[:5]) or "(none)"
+            raise SystemExit(f"no claude-config-* or milestone-* tag found; recent tags: {recent}")
+        lost_log = git("log", "--oneline", f"{target}..main").stdout.strip()
+        lost_stat = git("diff", "--stat", target, "main").stdout.strip()
+        print(f"revert would reset main to {target} and force-push, discarding:")
+        print(lost_log or "  (no commits after the tag)")
+        if lost_stat:
+            print(lost_stat)
+        if not getattr(args, "confirm", False):
+            print("dry run: nothing changed. Re-run with --confirm to reset and force-push.")
+            return
         paused = pause_autosync()
         try:
             git("checkout", "main")
-            tags = git("tag", "--sort=-creatordate").stdout.strip().splitlines()
-            target = next(
-                (t for t in tags if t.startswith("claude-config-") or t.startswith("milestone-")),
-                None,
-            )
-            if not target:
-                recent = ", ".join(tags[:5]) or "(none)"
-                raise SystemExit(
-                    f"no claude-config-* or milestone-* tag found; recent tags: {recent}"
-                )
             git("reset", "--hard", target)
             git("push", "--force-with-lease", "origin", "main")
             print(f"reverted main to {target} and force-pushed")
@@ -2197,6 +2306,12 @@ def build_parser() -> argparse.ArgumentParser:
     cn.add_argument("--session", default=default_session())
     cn.add_argument("--exclude", action="append", metavar="ID",
                     help="skip this task id or label (repeatable)")
+    cn.add_argument("--reviewed-only", action="store_true",
+                    help="only tasks a person wrote (origin ant/collab) or marked humanReviewed "
+                         "(headless skip-permissions callers, task 12495)")
+    cn.add_argument("--skip-unplanned-large", action="store_true",
+                    help="skip tasks the size estimator calls oversized that link no "
+                         "docs/plans/PLAN-*.md (unattended callers, task 14370)")
     cn.add_argument("--hours", type=float, default=DEFAULT_LEASE_HOURS)
     cn.add_argument("--machine", help="override detected machine (<<MACHINE_1_ID>>/<<MACHINE_2_ID>>)")
     cn.add_argument("--project", metavar="SLUG",
@@ -2306,7 +2421,13 @@ def build_parser() -> argparse.ArgumentParser:
     fn.add_argument(
         "--revert",
         action="store_true",
-        help="pause autosync, reset main to last claude-config-*/milestone-* tag, force-push",
+        help="reset main to last claude-config-*/milestone-* tag and force-push; needs "
+        "--fence-token of a live lease, and is a dry run (diffstat only) unless --confirm",
+    )
+    fn.add_argument(
+        "--confirm",
+        action="store_true",
+        help="with --revert: actually reset and force-push (default prints what would be lost)",
     )
     fn.set_defaults(func=cmd_finish)
 

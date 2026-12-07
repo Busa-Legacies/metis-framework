@@ -1,3 +1,13 @@
+---
+title: Tier 1 Governed State Model
+type: process
+tags: [process, tasks, models]
+related:
+- docs/process/live-status.md
+- docs/process/task-queue.md
+- docs/process/task-state-contract.md
+code: []
+---
 # Tier 1 Governed State Model
 
 Last updated: 2026-04-14 12:09 PDT

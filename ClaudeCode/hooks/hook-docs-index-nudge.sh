@@ -89,7 +89,7 @@ print(rel)
   # Not indexed → deny creation with an actionable message.
   _log deny "unindexed-canonical-doc"
   cat <<JSON
-{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "DOC-INDEX create-gate: '${rel}' is a new canonical doc not listed in docs/DOC-INDEX.yaml, and an un-indexed canonical doc is unfinished. Either (a) create the file, then run 'python3 scripts/build-doc-index.py' to add its entry (it auto-derives id/path/title/type); or (b) if this is NOT a canonical doc (generated state, a dated one-off report), file it where the standard puts it — workspace/state/ or a dated sub-dir — and the classifier will let it through. Escape a false positive by setting DOC_INDEX_GATE=off for the write. Verify: python3 scripts/doc-index-verify.py --strict-unindexed"}}
+{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "DOC-INDEX create-gate: '${rel}' is a new canonical doc not listed in docs/DOC-INDEX.yaml, and an un-indexed canonical doc is unfinished. Either (a) create the file, then run 'python3 scripts/docs-tag-sweep.py --write && python3 scripts/build-doc-index.py && python3 scripts/build-docs-map.py' to tag it and add its entry (frontmatter title/type/tags/related/code are derived; CI gates on all three, #6510); or (b) if this is NOT a canonical doc (generated state, a dated one-off report), file it where the standard puts it — workspace/state/ or a dated sub-dir — and the classifier will let it through. Escape a false positive by setting DOC_INDEX_GATE=off for the write. Verify: python3 scripts/doc-index-verify.py --strict-unindexed"}}
 JSON
   exit 0
 fi
@@ -129,7 +129,7 @@ marker="${TMPDIR:-/tmp}/.claude-docs-index-nudge-${sid}"
 
 _log warn "consult-before-search"
 cat <<'JSON'
-{"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "CONSULT-BEFORE-SEARCH: you're searching docs/ directly. docs/DOC-INDEX.yaml is the structural index of every canonical doc (id, path, title, concepts, components) — skim it first to jump straight to the right file instead of grepping blindly; it's the cheaper path. This is a one-time per-session reminder; proceed with your search after."}}
+{"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": "CONSULT-BEFORE-SEARCH: you're searching docs/ directly. docs/README.md is the docs map (by area, by tag, most referenced) and docs/DOC-INDEX.yaml the structural index of every canonical doc (id, path, title, concepts, related, code) — skim them first to jump straight to the right file instead of grepping blindly; it's the cheaper path. This is a one-time per-session reminder; proceed with your search after."}}
 JSON
 
 exit 0

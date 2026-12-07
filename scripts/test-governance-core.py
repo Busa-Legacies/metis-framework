@@ -284,7 +284,7 @@ label = {"checkouts": [{"issue": None, "taskId": "#7"}, {"issue": None, "taskId"
 check(len(A.find_records(label, 7)) == 1, "find_records: should match a label lease by its taskId")
 
 # Titles must stand alone — a "#NNN" task-number reference in a title is rejected at
-# create time (Ant 2026-06-29); clean and hashtag-free titles pass.
+# create time (the owner 2026-06-29); clean and hashtag-free titles pass.
 check(raises(S.validate_title, "x", {"title": "follow-up to #434 config seam"}),
       "title: a '#NNN' task-number reference should be rejected")
 check(raises(S.validate_title, "x", {"title": "#367 arbiter decoder JSON"}),

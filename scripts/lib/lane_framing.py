@@ -71,7 +71,7 @@ LANE_PREAMBLES = {
 
 
 # Lanes whose IN-TASK output involves craft decisions (architecture, dependencies, scope, polish,
-# voice) get Ant's calibrated CRAFT stances prepended so their choices match his judgment — the
+# voice) get the owner's calibrated CRAFT stances prepended so their choices match his judgment — the
 # executor half of the reasoning-trust loop (interactive sessions already get the full digest at
 # SessionStart; lanes never did). arbiter is EXCLUDED: it must emit pure JSON and gains nothing from
 # craft prose. Only the --scope craft subset is injected (never money/external/escalation/autonomy
@@ -107,7 +107,7 @@ _REPO = _os.environ.get('METIS_HOME', _os.path.expanduser('~/metis-os'))
 
 @_functools.lru_cache(maxsize=1)
 def _craft_principles():
-    """Ant's craft/taste stances as a compact block for lane injection. Fail-safe: any error → ''
+    """the owner's craft/taste stances as a compact block for lane injection. Fail-safe: any error → ''
     (a lane MUST still run if the ledger/tool is missing). Cached once per process — a dispatch
     process is short-lived, so staleness within a run is a non-issue.
 
@@ -141,7 +141,7 @@ def craft_stances_applied(lane):
 
 def frame_message(lane, message):
     """Prepend the lane role so the model is framed even though openclaw won't inject bootstrap.md.
-    For craft-producing lanes, also prepend Ant's craft stances ABOVE the role preamble so the
+    For craft-producing lanes, also prepend the owner's craft stances ABOVE the role preamble so the
     preamble's strict output-format rules stay adjacent to the task. 'main' is the catch-all
     strategy lane — left unframed."""
     pre = LANE_PREAMBLES.get(lane)

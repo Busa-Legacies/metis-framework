@@ -59,9 +59,9 @@ ROUTING_LINE_THRESHOLD = 50
 BOARD_START = "<!-- SELF-REVIEW:START -->"
 BOARD_END = "<!-- SELF-REVIEW:END -->"
 
-# Short system context handed to warden so "applicable" is grounded in Ant's setup.
+# Short system context handed to warden so "applicable" is grounded in the owner's setup.
 SYSTEM_CONTEXT = (
-    "Ant's system: Claude Code is an orchestrator that should ROUTE codegen/research "
+    "the owner's system: Claude Code is an orchestrator that should ROUTE codegen/research "
     "to free local Ollama lanes (smith/scout/warden/echo) to save Claude quota; it has "
     "a session 'end' protocol, a governed tasks.json pipeline, LaunchAgent automations, "
     "and dashboards. Two machines: <<MACHINE_1_ID>> (<<MACHINE_1_ID>>) and <<MACHINE_2_ID>>. Fixes are things like hooks, "
@@ -99,10 +99,6 @@ USER_SIGNALS = {
     ),
 }
 RATE_LIMIT = re.compile(r"rate.?limit|usage limit|5-hour", re.I)
-TOOL_ERR = re.compile(
-    r"(command not found|no such file|traceback|error:|exception|fatal:|permission denied|failed to|cannot )",
-    re.I,
-)
 
 # #5048 — routing_miss should fire only on clearly reusable CODE that belonged in a
 # <<MACHINE_1_ID>> lane, never on a small focused write, a doc/reference/config file, or a
@@ -242,7 +238,12 @@ def scan_transcript(path, machine):
     cands = []
     saw_lane_call = False
     saw_handson_diag = False  # #5048: session doing hands-on infra diagnosis, not codegen
+    # #5048: one routing decision per file per session. A session that rewrites the same
+    # file four times made ONE call to write it inline, not four; repeat writes bump the
+    # first flag's rewrite count instead of adding a flag (11 of 70 flags in a 7d sample).
+    routing_flagged = {}
     err_streak = 0
+    in_round, round_err, streak_ts = False, False, ""
     cap_hit = False
     for i, turn in enumerate(turns):
         if (
@@ -275,34 +276,56 @@ def scan_transcript(path, machine):
                     if (n >= ROUTING_LINE_THRESHOLD
                             and not _routing_exempt(fp)
                             and not saw_handson_diag):
-                        cands.append(
-                            {
-                                "session": label,
-                                "machine": machine,
-                                "category": "routing_miss",
-                                "ts": turn["ts"],
-                                "user": "(no user turn — structural)",
-                                "context": f"{tu['name']} {fp} — {n} lines inline, no <<MACHINE_1_ID>>-lane call in session",
-                            }
-                        )
-        if turn["role"] == "user" and (
-            turn["errored"] or any(TOOL_ERR.search(r) for r in turn["tool_results"])
-        ):
-            err_streak += 1
-            if err_streak >= 3:
-                cands.append(
-                    {
-                        "session": label,
-                        "machine": machine,
-                        "category": "tool_error_streak",
-                        "ts": turn["ts"],
-                        "user": "(repeated tool errors)",
-                        "context": context_snippet(turns, i) + f" | streak={err_streak}",
-                    }
-                )
-                err_streak = 0
+                        prior = routing_flagged.get(fp)
+                        if prior is not None:
+                            prior["rewrites"] += 1
+                            prior["lines"] = max(prior["lines"], n)
+                            prior["context"] = (
+                                f"{prior['tool']} {fp} — {prior['lines']} lines inline"
+                                f" (rewritten {prior['rewrites']}x), no <<MACHINE_1_ID>>-lane call in session")
+                            continue
+                        cand = {
+                            "session": label,
+                            "machine": machine,
+                            "category": "routing_miss",
+                            "ts": turn["ts"],
+                            "user": "(no user turn — structural)",
+                            "context": f"{tu['name']} {fp} — {n} lines inline, no <<MACHINE_1_ID>>-lane call in session",
+                            "tool": tu["name"],
+                            "lines": n,
+                            "rewrites": 1,
+                        }
+                        routing_flagged[fp] = cand
+                        cands.append(cand)
+        # #12350: a streak is 3+ consecutive errored tool ROUNDS with no assistant prose
+        # between them. A round is one batch of results (a parallel batch writes one user
+        # line per result, so counting lines read one failed 3-call batch as a "streak").
+        # Only the transcript's is_error counts: tool_result text mixes stdout, where
+        # "exception"/"error:" is usually data (same rule as hook-tool-error-breaker.sh).
+        # The streak is judged when the agent opens its next round still silent.
+        if turn["role"] == "user" and turn["tool_results"]:
+            if not in_round:
+                if err_streak >= 3:
+                    cands.append(
+                        {
+                            "session": label,
+                            "machine": machine,
+                            "category": "tool_error_streak",
+                            "ts": streak_ts,
+                            "user": "(repeated tool errors)",
+                            "context": context_snippet(turns, i) + f" | streak={err_streak} rounds",
+                        }
+                    )
+                    err_streak = 0
+                in_round, round_err = True, False
+            round_err = round_err or turn["errored"]
+            streak_ts = turn["ts"]
         elif turn["role"] == "assistant":
-            err_streak = 0
+            if in_round:
+                err_streak = err_streak + 1 if round_err else 0
+                in_round = False
+            if turn["text"]:
+                err_streak = 0  # the agent spoke: the errors were acknowledged
         if is_human_turn(turn):
             t = turn["text"][:500]
             cat = None
@@ -357,6 +380,50 @@ def pull_jarry():
         return 0
 
 
+def denoise(cands, cap=MAX_CANDIDATES):
+    """De-noise the heuristic candidates and cap what the scout lane sees.
+
+    Returns (candidates_for_scout, signal_counts).
+
+    A user-turn candidate (correction, redirect, ...) dedupes on its user text, so the
+    same message echoed across resumed transcripts counts once. A STRUCTURAL candidate
+    (routing_miss, tool_error_streak, rate_limit_cap_hit) has a constant placeholder for
+    its user text, so keying on that alone collapsed every one of them into a single
+    candidate per run — the ledger logged `routing_miss: 1` every week regardless of
+    whether the heuristic fired 1 or 70 times, and the effectiveness check behind #5048
+    could never show the fix working. Structural candidates dedupe on their context
+    (session + file + size) instead.
+
+    signal_counts is taken BEFORE the cap so the ledger records what fired; the cap is
+    then applied round-robin across categories so a structural flood (59 routing_miss
+    in one 7d sample) cannot starve the user-turn signals out of the scout list.
+    """
+    from collections import Counter, OrderedDict
+
+    seen, deduped = set(), []
+    for c in cands:
+        structural = c["user"].startswith("(")
+        key = ((c["category"], c["session"], c["context"][:160]) if structural
+               else (c["category"], c["user"][:60]))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(c)
+    signal_counts = dict(Counter(c["category"] for c in deduped))
+    if len(deduped) <= cap:
+        return deduped, signal_counts
+    by_cat = OrderedDict()
+    for c in deduped:
+        by_cat.setdefault(c["category"], []).append(c)
+    capped = []
+    while len(capped) < cap and any(by_cat.values()):
+        for cat in list(by_cat):
+            if by_cat[cat]:
+                capped.append(by_cat[cat].pop(0))
+                if len(capped) >= cap:
+                    break
+    return capped, signal_counts
+
+
 def discover(days, latest):
     roots = [(LOCAL_TRANSCRIPTS, "jay"), (JARRY_MIRROR, "<<MACHINE_2_ID>>")]
     files = []
@@ -374,7 +441,7 @@ def discover(days, latest):
 
 
 # ---------------------------------------------------------------- stage 2: scout
-SCOUT_PROMPT = """You are reviewing flagged moments from Claude Code agent sessions (the agent is "<<MACHINE_1_ID>>", working for Ant). A cheap heuristic flagged these as POSSIBLE misses/friction. Separate real misses from false positives, then find recurring patterns.
+SCOUT_PROMPT = """You are reviewing flagged moments from Claude Code agent sessions (the agent is "<<MACHINE_1_ID>>", working for the owner). A cheap heuristic flagged these as POSSIBLE misses/friction. Separate real misses from false positives, then find recurring patterns.
 
 For EACH candidate: verdict = "real_miss" or "false_positive", a short category, a one-line lesson (empty if false_positive).
 Then synthesize the top 3-6 RECURRING patterns across the real misses, each with a concrete proposed fix (a hook, a rule, a habit). Be specific; skip generic advice.
@@ -537,6 +604,55 @@ def norm_owner(agent):
 def sig_of(title):
     norm = re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
     return hashlib.sha1(norm.encode()).hexdigest()[:10]
+
+
+# #12345: sig_of is an exact-title hash, so scout re-wording a pattern minted a fresh task for a
+# fix that had already shipped (the inline/lane pattern was minted 5 times: #6110, #7025, #7970,
+# #12345, #12355). similar_fix folds a reworded title onto the prior promoted fix. The synonym
+# map collapses the vocabulary scout actually rotates through for the same miss; the overlap
+# bar (>= 0.5 of the shorter title's content words) was checked against the real ledger: it
+# folds every rewording cluster and joins no two distinct patterns.
+_SIM_STOP = set("a an the to of in on for and or with without by from is are get gets go no not "
+                "when after instead into via user users its it as be at".split())
+_SIM_SYN = {
+    "code": "inline", "codegen": "inline", "write": "inline", "writes": "inline",
+    "generation": "inline", "routing": "route", "routed": "route", "dispatch": "route",
+    "delegation": "route", "bypass": "route", "bypasses": "route", "lanes": "lane",
+    "smith": "lane", "unanswered": "respond", "response": "respond", "dropped": "respond",
+    "buried": "respond", "requests": "request", "errors": "error", "streak": "error",
+    "streaks": "error", "failures": "error",
+}
+SIMILAR_FIX_MIN_OVERLAP = 0.5
+
+
+def _sim_tokens(title):
+    out = set()
+    for w in re.findall(r"[a-z]+", (title or "").lower()):
+        if w in _SIM_STOP or len(w) < 3:
+            continue
+        w = _SIM_SYN.get(w, w)
+        if w.endswith("s") and len(w) > 4:
+            w = w[:-1]
+        out.add(w)
+    return out
+
+
+def similar_fix(led, title):
+    """The prior PROMOTED ledger fix whose title is a rewording of `title`, or None."""
+    a = _sim_tokens(title)
+    if len(a) < 2:
+        return None
+    best, best_score = None, 0.0
+    for f in led.get("fixes", {}).values():
+        if not f.get("taskId"):
+            continue
+        b = _sim_tokens(f.get("title", ""))
+        if len(b) < 2:
+            continue
+        score = len(a & b) / min(len(a), len(b))
+        if score >= SIMILAR_FIX_MIN_OVERLAP and score > best_score:
+            best, best_score = f, score
+    return best
 
 
 def load_ledger():
@@ -844,7 +960,7 @@ COMPLIANCE_HISTORY = os.path.join(REPO, "<<MACHINE_1_ID>>", "state", "compliance
 # (judge-validate.py F1 1.0 / FN 0.0). The higher-fidelity 235B frontier judge is a MONTHLY
 # escalation (first cadence run of each month) — batch/async, needs Studio reachable + GPU
 # headroom, so it never gates the weekly loop. This is the build plan's recommended default
-# (docs/process/state/run-results/policy-diagnostics-build-plan.md, "Open decision for Ant").
+# (docs/process/state/run-results/policy-diagnostics-build-plan.md, "Open decision for the owner").
 FLEET_AGGREGATE = os.path.join(REPO, "scripts", "compliance", "fleet-aggregate.py")
 FLEET_LATEST = os.path.join(REPO, "docs", "process", "state", "policy-diagnostics", "fleet-latest.json")
 JUDGE_WEEKLY = "<<MACHINE_1_ID>>-35b"       # fast, validated, always-run
@@ -989,6 +1105,7 @@ def run_compliance_stage(led, date_str, latest, dry_run, no_promote):
     run_lane_adherence_stage(led, date_str)
     run_routing_distill_stage(date_str)
     run_fix_ledger_stage(date_str)
+    run_rule_enforcement_stage(date_str)
 
     # Phase 3 (#5245): blend the per-machine partitions into the fleet view + mint on backfired/DOA.
     run_fleet_aggregate_stage(led, date_str, dry_run=False, no_promote=no_promote)
@@ -1040,6 +1157,20 @@ def run_fix_ledger_stage(date_str):
                 print(f"[self-review:fixes] {line.strip()}")
     except Exception as e:
         print(f"[self-review:fixes] skipped ({e})")
+
+
+def run_rule_enforcement_stage(date_str):
+    """#17435: fail loud on a registry row whose enforcer moved or whose prose revisitBy passed,
+    so an accept-advisory verdict gets re-judged instead of read as permanent. Guarded."""
+    script = os.path.join(REPO, "scripts", "rule-enforcement.py")
+    try:
+        r = subprocess.run([sys.executable, script, "check"], cwd=REPO,
+                           capture_output=True, text=True, timeout=60)
+        for line in (r.stdout or "").splitlines():
+            if line.strip():
+                print(f"[self-review:rules] {line.strip()}")
+    except Exception as e:
+        print(f"[self-review:rules] skipped ({e})")
 
 
 def _is_first_cadence_of_month(led, date_str):
@@ -1209,19 +1340,9 @@ def main():
     for f, machine in files:
         cands.extend(scan_transcript(f, machine))
 
-    # de-noise + cap
-    seen, deduped = set(), []
-    for c in cands:
-        key = (c["category"], c["user"][:60])
-        if key not in seen:
-            seen.add(key)
-            deduped.append(c)
-    deduped = deduped[:MAX_CANDIDATES]
+    deduped, cat_counts = denoise(cands)
 
     date_str = datetime.date.today().isoformat()
-    from collections import Counter
-
-    cat_counts = dict(Counter(c["category"] for c in deduped))
 
     # session (end-protocol) mode: lightweight — flag + feed ledger, no warden/promote
     if args.latest:
@@ -1288,13 +1409,16 @@ def main():
             sig = sig_of(p.get("title", ""))
             cat = category_of_pattern(p, deduped, cat_counts)
             existing = led["fixes"].get(sig)
+            note = "pattern recurred"
+            if not existing:
+                existing = similar_fix(led, p.get("title", ""))
+                if existing:
+                    note = f"pattern recurred (reworded: {p.get('title', '')[:80]!r})"
             if existing:
                 # recurring pattern: bump, don't duplicate
                 existing["occurrences"] = existing.get("occurrences", 1) + 1
                 existing["last_seen"] = date_str
-                existing.setdefault("history", []).append(
-                    {"date": date_str, "note": "pattern recurred"}
-                )
+                existing.setdefault("history", []).append({"date": date_str, "note": note})
             else:
                 if new_count >= MAX_PROMOTE:
                     continue
@@ -1354,9 +1478,9 @@ def main():
     )
 
     # Reasoning distiller (A3, PLAN-reasoning-trust-loop.md): on the same weekly
-    # cadence, synthesize Ant's reasoning corpus (mindset ledger + decision ratings
+    # cadence, synthesize the owner's reasoning corpus (mindset ledger + decision ratings
     # + resolved decisions) into PROPOSED doctrine deltas + WSJF weights. Balanced
-    # posture (Ant 2026-08-15): the distiller only reports recurring/explicit patterns,
+    # posture (the owner 2026-08-15): the distiller only reports recurring/explicit patterns,
     # and every proposal is HELD in docs/process/reasoning-proposals/ behind the
     # validation gate — nothing auto-applies. Best-effort + non-fatal + MLX-down-safe.
     if not args.dry_run:
@@ -1397,7 +1521,7 @@ def main():
     # review-gated, but nothing fired the distiller on a cadence. Wire it here beside its
     # twin. Empty-bank safe (no deltas -> prints "nothing to synthesize", exit 0) and
     # MLX-down safe (raw-aggregation fallback). Writes only to voice-proposals/ — never
-    # the Ant-locked voice-profile.md. Self-activates once Ant edits drafts in Studio.
+    # the Ant-locked voice-profile.md. Self-activates once the owner edits drafts in Studio.
     if not args.dry_run:
         try:
             here = os.path.dirname(os.path.abspath(__file__))
@@ -1410,8 +1534,8 @@ def main():
         except Exception as e:  # noqa: BLE001 — never let the voice distiller sink the review
             sys.stderr.write(f"[self-review] voice-distiller skipped ({e}).\n")
 
-    # Calibration-coverage snapshot (Ant 2026-08-16: quantify + self-improvement stances):
-    # the calibration-coverage model measures how completely Ant's value-system is captured
+    # Calibration-coverage snapshot (the owner 2026-08-16: quantify + self-improvement stances):
+    # the calibration-coverage model measures how completely the owner's value-system is captured
     # across the decision-domain taxonomy. Snapshot it each run to a history ledger so growth
     # or drift (a domain regressing to thin/empty) is trackable over time — the calibration
     # process self-monitoring. Read-only + best-effort; never sinks the review.

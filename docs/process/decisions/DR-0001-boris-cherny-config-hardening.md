@@ -1,3 +1,11 @@
+---
+title: 'DR-0001: Harden Claude Code config from Boris Cherny research'
+type: decision-record
+tags: [process, decisions, models, decision, research]
+related:
+- docs/process/decisions/DR-0002-decision-record-standard.md
+code: []
+---
 # DR-0001: Harden Claude Code config from Boris Cherny research
 
 - **Status:** Accepted

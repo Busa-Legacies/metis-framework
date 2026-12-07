@@ -9,8 +9,19 @@ session_id=$(printf '%s' "$data" | jq -r '.session_id // empty' 2>/dev/null | tr
 metrics_file="/tmp/claude-session-${session_id}.metrics"
 [ -f "$metrics_file" ] || exit 0
 
-# shellcheck source=/dev/null
-source "$metrics_file"
+# #14505: parse the metrics file as KEY=VALUE data, never `source` it. It sits at a predictable
+# /tmp path, so sourcing gave shell execution to anything that could write it. Only the known
+# keys with plain numeric values are taken; the file must be owned by this user.
+_load_metrics() {
+  local k v
+  [ -O "$1" ] || return 1
+  while IFS='=' read -r k v || [ -n "$k" ]; do
+    case "$k" in RATE_5H_PCT|RATE_5H_RESETS|RATE_7D_PCT|RATE_7D_RESETS|CTX_PCT|SEEDED) ;; *) continue ;; esac
+    case "$v" in *[!0-9.]*) continue ;; esac
+    printf -v "$k" '%s' "$v"
+  done < "$1"
+}
+_load_metrics "$metrics_file"
 
 RATE_5H_PCT=${RATE_5H_PCT:-0}
 CTX_PCT=${CTX_PCT:-0}

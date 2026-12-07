@@ -1,3 +1,19 @@
+---
+title: Multi-Provider Agent Framework
+type: process
+tags: [process, agents, architecture]
+related:
+- docs/process/<<MACHINE_1_ID>>-lanes.md
+- docs/process/shared-memory-migration-runbook.md
+code:
+- ClaudeCode/CLAUDE.md
+- ClaudeCode/codex/instructions.md
+- ClaudeCode/mirror-manifest.json
+- scripts/copilot-signup-watch.py
+- scripts/migrate-shared-memory.sh
+- scripts/platform-parity-check.py
+- scripts/sync-codex-surface.py
+---
 # Multi-Provider Agent Framework
 
 > Status: **active** · Owner: orchestration layer · Created 2026-06-06
@@ -202,7 +218,7 @@ To bring up `<tool>` as a first-class driver:
 | Claude Code | driver, engine | **live** | reference implementation |
 | Codex CLI | driver, engine | **live** | command surface (`.codex/prompts/`), fixed instructions, shared memory, session id |
 | OpenClaw lanes | executor, engine | **live** | documented as a role in the registry |
-| Antigravity CLI (ex-Gemini) | driver, engine | **declined** | Bundling gate PASSES (Pro/Ultra get bundled Antigravity rate limits, not metered pay-per-API) but the **quota fails**: post-March-2026 credits cut Pro to ~100 req/day with an effectively weekly hard cap and multi-day lockouts reported. A rung that can lock out for a week violates the ladder's never-down property. Gemini is already in the ladder as <<MACHINE_1_ID>> fallback 3 on a FREE API key, so the paid tier adds no lane capacity: Ant downgrading to storage-only (2026-07-29). If Gemini is ever needed in a lane, use a metered AI Studio key, not the consumer tier. |
+| Antigravity CLI (ex-Gemini) | driver, engine | **declined** | Bundling gate PASSES (Pro/Ultra get bundled Antigravity rate limits, not metered pay-per-API) but the **quota fails**: post-March-2026 credits cut Pro to ~100 req/day with an effectively weekly hard cap and multi-day lockouts reported. A rung that can lock out for a week violates the ladder's never-down property. Gemini is already in the ladder as <<MACHINE_1_ID>> fallback 3 on a FREE API key, so the paid tier adds no lane capacity: the owner downgrading to storage-only (2026-07-29). If Gemini is ever needed in a lane, use a metered AI Studio key, not the consumer tier. |
 | GitHub Copilot | driver | **blocked** | CLI + cloud agent, both read `AGENTS.md`; cheapest paid agent ($10/mo) and best GitHub-native fit. New Pro/Pro+/Max **signups paused since 2026-04-20** → `scripts/copilot-signup-watch.py` (daily) alerts when they reopen; build the adapter then. |
 | Cursor | driver | **declined** | $20/mo agentic IDE w/ headless CLI; editor surface is redundant with Claude Code + Codex for a headless framework. Revisit only if an IDE surface is wanted. |
 

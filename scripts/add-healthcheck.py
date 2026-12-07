@@ -4,7 +4,7 @@
 The loop closer: every time we fix a mechanically-detectable bug, we run this to add a
 regression check to the daily self-heal harness. The check lives in the repo-tracked
 registry (docs/process/state/health-checks.json), runs every morning, and routes to the
-worklist (or @Ant, if --tier ant) when it ever trips again. No python editing; syncs to
+worklist (or @the owner, if --tier ant) when it ever trips again. No python editing; syncs to
 every machine.
 
 The check is COMMAND-based: a shell command that exits 0 when healthy, non-zero when the
@@ -17,7 +17,7 @@ Options:
   --cmd STR          shell command; exit ok-exit = healthy, else = finding (required)
   --heal STR         shell command to auto-fix on failure (then re-checks); only safe,
                      idempotent, reversible fixes belong here — else leave it to the worklist
-  --tier T           auto|agent|ant  (default agent — worklist, never pings Ant)
+  --tier T           auto|agent|ant  (default agent — worklist, never pings the owner)
   --bug-ref STR      the bug this guards (#NNN or commit) — shown when it trips
   --fail-detail STR  one-line description shown when the check fails
   --ok-detail STR    one-line shown when healthy (optional)
@@ -119,7 +119,7 @@ def main():
     reg["checks"] = [c for c in reg["checks"] if c["name"] != args.name] + [entry]
     save(reg)
     print(f"✅ registered self-heal check '{args.name}' (tier={args.tier}) → {os.path.relpath(REGISTRY, REPO)}")
-    print(f"   it runs every morning; trips → {'@Ant ping' if args.tier=='ant' else 'self-heal worklist'}.")
+    print(f"   it runs every morning; trips → {'@the owner ping' if args.tier=='ant' else 'self-heal worklist'}.")
 
 
 if __name__ == "__main__":

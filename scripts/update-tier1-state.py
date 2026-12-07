@@ -8,6 +8,16 @@ import json
 import os
 import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+import log as _log  # noqa: E402
+from errors import ConfigError  # noqa: E402
+
+LOG = _log.get_logger("update-tier1-state")
+
+
+class _CommandError(ConfigError, ValueError):
+    """Bad CLI argument/command; stays a ValueError for any caller catching the old type."""
+
+
 from tier1_state_constants import (  # noqa: E402,F401  re-export (#6460 Slice 1): preserve uts.<CONST>
     ALLOWED_STATE_TRANSITIONS,
     BOARD_FIELDS,
@@ -43,6 +53,7 @@ from tier1_state_validation import (  # noqa: F401  re-export (extracted)
     validate_decision,
     validate_done_when,
     validate_focus_patch,
+    validate_prerequisites,
     validate_state_transition,
     validate_task_patch,
     validate_task_shape,
@@ -64,8 +75,6 @@ from tier1_state_io import (  # noqa: F401  re-export (extracted)
     _git,
     _git_locked,
     _heal_stale_index_lock,
-    _holder_alive,
-    _holder_is_leaked,
     _release_sync_lock,
     dump_json,
     load_json,
@@ -106,6 +115,7 @@ from tier1_state_ops import (  # noqa: F401  re-export (extracted)
     correct_state,
     lifecycle_advance,
     create_milestone,
+    move_milestone,
     create_project,
     create_task,
     delete_milestone,
@@ -197,7 +207,7 @@ def cmd_enums(args):
         return
     if field:
         if field not in vals:
-            print(f"unknown field {field!r} — valid fields: {', '.join(sorted(vals))}", file=sys.stderr)
+            LOG.error(f"unknown field {field!r} — valid fields: {', '.join(sorted(vals))}")
             sys.exit(1)
         v = vals[field]
         print(f"{field}: {', '.join(v) if v else '(none configured)'}")
@@ -216,7 +226,7 @@ def cmd_requirements(args):
     state = args.state
     valid = _valid_values_map()["state"]
     if state not in valid:
-        print(f"unknown state {state!r} — valid states: {', '.join(valid)}", file=sys.stderr)
+        LOG.error(f"unknown state {state!r} — valid states: {', '.join(valid)}")
         sys.exit(1)
     board_fields = ["area", "agent", "machine", "origin"]
     create_required = sorted(CREATE_TASK_REQUIRED_FIELDS) + board_fields
@@ -337,6 +347,15 @@ def main():
     delms_p.add_argument("--milestone-id", required=True)
     delms_p.add_argument("--check", action="store_true", help="Print without writing")
     delms_p.add_argument("--no-commit", action="store_true", help="Skip the automatic atomic commit")
+
+    mvms_p = sub.add_parser("move-milestone", help="Move one milestone up or down by one place (order drives the project's live front); audited in milestoneMoves[]")
+    mvms_p.add_argument("--actor", required=True)
+    mvms_p.add_argument("--slug", required=True)
+    mvms_p.add_argument("--milestone-id", required=True)
+    mvms_p.add_argument("--direction", required=True, choices=["up", "down"])
+    mvms_p.add_argument("--expected-order", required=True, help="Comma-separated milestone ids in the order you saw them; a different live order is refused as stale")
+    mvms_p.add_argument("--check", action="store_true", help="Print without writing")
+    mvms_p.add_argument("--no-commit", action="store_true", help="Skip the automatic atomic commit")
 
     reassign_p = sub.add_parser("reassign-task", help="Move a task to a different milestone (or --unassign) within its project")
     reassign_p.add_argument("--actor", required=True)
@@ -472,6 +491,9 @@ def main():
     elif args.command == "delete-milestone":
         with tasks_lock():
             delete_milestone(args)
+    elif args.command == "move-milestone":
+        with tasks_lock():
+            move_milestone(args)
     elif args.command == "reassign-task":
         with tasks_lock():
             reassign_task(args)
@@ -491,7 +513,7 @@ def main():
     elif args.command == "live-focus-update":
         update_live_focus(args)
     else:
-        raise ValueError(f"unknown command: {args.command}")
+        raise _CommandError(f"unknown command: {args.command}")
 
 
 if __name__ == "__main__":

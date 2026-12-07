@@ -57,7 +57,7 @@ check("P1 dashboard queued = 4×3×1 = 12", p.score_task(task("#a", "Dashboard",
 check("P2 G1 in_progress = 5×2×1.3 = 13", p.score_task(task("#b", "Automation", "P2", "in_progress"), GOALS)["score"] == 13.0)
 check("P3 G1 queued = 5×1×1 = 5", p.score_task(task("#c", "Automation", "P3"), GOALS)["score"] == 5.0)
 check("blocked halves readiness (P1 G2 blocked = 4×3×0.5 = 6)",
-      p.score_task(task("#d", "Dashboard", "P1", blocker="waiting on Ant"), GOALS)["score"] == 6.0)
+      p.score_task(task("#d", "Dashboard", "P1", blocker="waiting on the owner"), GOALS)["score"] == 6.0)
 check("state=blocked also 0.5", p.score_task(task("#e", "Dashboard", "P1", state="blocked"), GOALS)["readiness"] == 0.5)
 check("needs_verification readiness 1.2",
       p.score_task(task("#f", "Dashboard", "P2", state="needs_verification"), GOALS)["readiness"] == 1.2)

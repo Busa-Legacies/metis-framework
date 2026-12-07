@@ -18,7 +18,7 @@ BOARD_FIELDS = ("area", "agent", "machine")
 VALID_TASK_STATES = {
     "inbox",
     "queued",
-    "open",  # opened + gated on Ant (needs-you card): surfaces in the inbox AND the
+    "open",  # opened + gated on the owner (needs-you card): surfaces in the inbox AND the
              # relevant project room; owner=ant is the human signal. Lightweight (no
              # rich fields) — like queued/inbox, but a distinct lane so it can't sit
              # silently in the backlog. See needs_you.py + docs/process/needs-you-standard.md.
@@ -83,6 +83,7 @@ TASK_MUTABLE_FIELDS = {
     "nextDecisionPoint",
     "stateCorrections",
     "planRef",  # optional: the planning/spec doc this task derives from (docs/plans/PLAN-*.md slug or a research/spec doc path) — makes the PLAN<->task link queryable, not freeform prose
+    "references",  # optional: ['path or URL', ...] the examples the result must match (reference screenshots, a promoted /prototype direction, Figma frame, ticket mockup). When set, the done gate requires a 'reference-match:' comparison in verificationMethod (#17845, reference_match_violation).
     "delegable",  # optional opt-in flag: set to "example-ops" to mark a task self-contained + safe to hand to a Partner-seat session in the example-ops repo (no metis-os access). This is the EXPLICIT gate claim-next/auto-delegate use to push work to Partner-seat — absent/none means it stays in a metis session (which may still run on the Example account for compute). Metis-dependent Example-topic work must NOT carry this. See docs/process/fleet-capability-routing.md.
     "idCollisionRenumberedFrom",  # set by merge-taskstate.py (#469) when a task-id collision renumbered this task to preserve it; the old id it carried
 
@@ -92,18 +93,40 @@ TASK_MUTABLE_FIELDS = {
     "project",
     "domain",
     "milestone",
+    "prerequisites",  # optional: ['#NNN', ...] structured dependency edges (#8738). Claimable only when every
+                      # listed task is done; validated (known ids, no self, no cycle) by validate_prerequisites.
+                      # Merge driver 3-way-merges it as a set so concurrent edits never drop a blocker.
     "origin",
     "originRef",
     "needsYouKind",
     "kindSource",
     "doneWhen",
     "decisionOptions",
+    "humanReviewed",  # task 12495: "<person> <YYYY-MM-DD>" once a person has read an agent/system-minted
+                      # task; claim-next --reviewed-only (the headless pace governor) requires it or origin ant/collab.
+    "repo",   # which repo the work's code lives in: metis-os | example-ops (task 12410, the owner 2026-10-27).
+              # Account routing (scripts/lib/example_context.py) pins a task to the Example Claude account
+              # only when repo is example-ops; required on create for example-* projects.
+    "kind",   # optional: "decision" marks a decision-map decision task (#8758); absent = ordinary work
+    "deskStep",  # optional (#15930): the at-a-desk step a person must do at one machine to unblock this
+                 # task: {"machine": <<MACHINE_1_ID>>|<<MACHINE_2_ID>>|studio|ops-thinkpad|any, "action": "<what to do>",
+                 # "probe"?: "<shell cmd, exit 0 = done>"}. Review Session's "I'm at <machine>" mode ranks
+                 # these first. Validated by validate_desk_step.
+    "mode",   # required when kind=decision: needs-anthony (batched into one AskUserQuestion sitting)
+              # or lane (scripts/decision-route.py dispatches it to scout, or the 235B lane at depth deep)
+              # or spike (a time-boxed throwaway prototype answers it; decision-route lists it)
+    "depth",  # optional on a lane decision: "deep" routes to the Studio 235B lane instead of scout
+    "map",    # optional: slug of the decision map (docs/maps/<slug>.md) this decision belongs to
     "recommendation",
-    "recommendationReasoning",  # #1360: the concise WHY behind the recommendation. Ant's norm —
+    "recommendationReasoning",  # #1360: the concise WHY behind the recommendation. the owner's norm —
     # every decide card carries a recommendation WITH reasoning (rendered inline "Recommended: X — <why>").
     # A genuine no-call (money/irreversible) omits both; never fabricate a placeholder (the #1006 lesson).
     "decisionContext",
     "decision",  # resolved outcome: the chosen decisionOptions.key (writeback sets it); comma-joined keys when decisionMultiSelect
+    "inboxLane",  # #4764: which Needs-You inbox lane an owner=ant card lands in. "triage" = the low-priority
+    # side-lane for AUTO-MINTED enrichment cards (the standing papers card) — out of the primary decide lane and
+    # out of the "needs you" badge by construction. Absent = the primary decide lane. Set by needs_you.py --lane
+    # at the source; get_inbox (dashboard tasks router) does the routing.
     "decisionMultiSelect",  # true => decisionOptions are a select-all-that-apply set, not one-of (inbox renders checkboxes + Submit)
     "sourceCruxBank",  # CC-792 #4073: for a calibration card, the crux-bank area (docs/process/state/crux-banks/<area>.json)
     "sourceCruxId",    # CC-792 #4073: the crux id within that bank ("__review__" for an area review card). Together they key
@@ -125,9 +148,9 @@ TASK_MUTABLE_FIELDS = {
                    # when a genuine external/committed deadline exists — never a default on every task.
                    # The projector flags dueAt<today & not-done as OVERDUE and dueAt≤+3d as DUE-SOON.
     "followUpAt",  # #DUE: optional SOFT human check-back — an ISO date to resurface this to a HUMAN for
-                   # a decision/nudge (NOT auto-executed — that is wakeWhen). For blocked / waiting-on-Ant
+                   # a decision/nudge (NOT auto-executed — that is wakeWhen). For blocked / waiting-on-the owner
                    # / parked work with no hard deadline and no machine-resumable condition. Human-set.
-    "followUpReason",  # #DUE: optional free-text — WHY to check back at followUpAt (e.g. "ping Ant re:
+    "followUpReason",  # #DUE: optional free-text — WHY to check back at followUpAt (e.g. "ping the owner re:
                    # Tiller sheets", "recheck vendor pricing"). Rendered next to the follow-up flag.
     "parkRetries",  # queue-runner transient parks (lane failed twice / infra / ready check): the
                     # runner parks the task `waiting` with a next-day wakeWhen and counts here;
@@ -150,17 +173,26 @@ VALID_DONEWHEN_TYPES = {"check", "acceptance", "both"}
 # wakeWhen: the condition a `waiting` task self-triggers on (scripts/task_wake.py).
 #   type=time  -> `at` is an ISO date/datetime; ready when now >= at.
 #   type=check -> `cmd` is a shell command; ready when it exits 0 (data soak / CI / external).
-VALID_WAKE_TYPES = {"time", "check"}
+#   type=meeting -> {date, match:[words], by}; ready when that day's meeting notes are in
+#                   (processed ledger or private hold) or the `by` backstop passes.
+VALID_WAKE_TYPES = {"time", "check", "meeting"}
 # wakeAction.kind: what the sweep does when the condition is met.
 #   dispatch (default) -> run the follow-up on a lane via the guarded dispatch path
 #   requeue            -> flip waiting->queued + clear wake blocker + notify (human/lane picks up)
-#   needs_you          -> page Ant via needs_you.emit (follow-up needs a human decision)
-VALID_WAKE_ACTIONS = {"dispatch", "requeue", "needs_you"}
+#   needs_you          -> page the owner via needs_you.emit (follow-up needs a human decision)
+#   resume             -> hand back to Claude with wakeAction.brief: message the original session
+#                         (wakeAction.session) if open and never ended, else a headless run
+VALID_WAKE_ACTIONS = {"dispatch", "requeue", "needs_you", "resume"}
 
-# WHO originated the task: ant=Ant directly asked; agent=agent proposed autonomously;
-# collab=agent proposed, Ant approved; system=automated review/check caught it
+# WHO originated the task: ant=the owner directly asked; agent=agent proposed autonomously;
+# collab=agent proposed, the owner approved; system=automated review/check caught it
 VALID_ORIGINS = {"ant", "agent", "collab", "system"}
 VALID_NEEDS_YOU_KINDS = {"decision", "question", "review", "alert"}
+# Decision-map tasks (#8758, docs/plans/PLAN-metis-project-workflow.md): kind + mode + depth.
+VALID_TASK_KINDS = {"decision"}
+VALID_TASK_REPOS = {"metis-os", "example-ops"}
+VALID_DECISION_MODES = {"needs-anthony", "lane", "spike"}
+VALID_DECISION_DEPTHS = {"standard", "deep"}
 VALID_NEEDS_YOU_KIND_SOURCES = {"minter", "manual", "backfill"}
 
 FOCUS_MUTABLE_FIELDS = {
@@ -192,3 +224,7 @@ REQUIRED_RICH_FIELDS = [
     "blockerOrNone",
     "nextAction",
 ]
+
+# #15930: machines a deskStep can name. Matches projects/metis-terminal/fleet-hosts.json `name`s,
+# plus "any" for a physical step that is not tied to one computer.
+VALID_DESK_MACHINES = {"<<MACHINE_1_ID>>", "<<MACHINE_2_ID>>", "studio", "ops-thinkpad", "any"}
