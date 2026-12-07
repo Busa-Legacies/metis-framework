@@ -415,13 +415,20 @@ _LIST = """PID\tStatus\tLabel
 
 
 def _run_jobfail(keepalive_labels):
-    real_sh, real_ka = sh.sh, sh._launchd_keepalive
+    # The fixture repo ships exactly one plist (the "declared" job), so the test does not
+    # depend on which launch agents the real repo happens to ship (the public export ships none).
+    import tempfile
+    fixture = tempfile.mkdtemp()
+    os.makedirs(os.path.join(fixture, "scripts", "launchagents"))
+    open(os.path.join(fixture, "scripts", "launchagents", "ant.notion-tag-intake-v2.plist"), "w").close()
+    real_sh, real_ka, real_repo = sh.sh, sh._launchd_keepalive, sh.REPO
     sh.sh = lambda cmd, **kw: (0, _LIST) if "launchctl list" in " ".join(cmd) else (0, "")
     sh._launchd_keepalive = lambda label: label in keepalive_labels
+    sh.REPO = fixture
     try:
         return sh.check_launchd_job_failing(False)
     finally:
-        sh.sh, sh._launchd_keepalive = real_sh, real_ka
+        sh.sh, sh._launchd_keepalive, sh.REPO = real_sh, real_ka, real_repo
 
 
 r = _run_jobfail({"ant.keepalive-tunnel"})
