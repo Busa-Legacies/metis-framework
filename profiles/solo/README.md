@@ -21,7 +21,7 @@ One person, one Mac, working with an AI assistant (Codex today; Claude optional)
 ```bash
 init/metis-init --profile solo --answers answers.json
 ```
-`answers.example.json` shows every field. This renders the profile, vendors the framework at `metis-core/`, creates the private repo `<owner>/<repo>` and pushes. It does not invite anyone: it prints the invite command to run once you have the person's GitHub username. Then send them `setup/bootstrap.sh` and `SETUP.md`.
+Run the 15-minute intake in [`INTAKE.md`](INTAKE.md) first; `answers.example.json` shows every field. This renders the profile, vendors the framework at `metis-core/`, creates the private repo `<owner>/<repo>` and pushes. It does not invite anyone: it prints the invite command to run once you have the person's GitHub username. Then send them `setup/bootstrap.sh` and `SETUP.md`.
 
 Render only (no git, no GitHub): `python3 init/render-profile.py --profile solo --answers answers.json --out DIR`.
 
