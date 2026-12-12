@@ -22,13 +22,16 @@ say "1/6  Apple developer tools (gives the Mac git)"
 if xcode-select -p >/dev/null 2>&1; then ok "already installed"
 else
   xcode-select --install || true
-  todo "A window opened. Click Install, wait for it to finish, then run this script again."
-  exit 0
+  todo "A window opened. Click Install. This script waits and carries on by itself."
+  until xcode-select -p >/dev/null 2>&1; do sleep 10; done
+  ok "installed"
 fi
 
 say "2/6  Homebrew (installs the other apps)"
 if ! command -v brew >/dev/null 2>&1; then
-  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+  todo "Type your Mac password if asked (nothing shows while you type), then press Return."
+  sudo -v
+  NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 fi
 [[ -x /opt/homebrew/bin/brew ]] && eval "$(/opt/homebrew/bin/brew shellenv)"
 grep -q 'brew shellenv' "$HOME/.zprofile" 2>/dev/null || echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> "$HOME/.zprofile"
@@ -46,8 +49,8 @@ install_app claude Claude
 say "4/6  Sign in to GitHub"
 if gh auth status >/dev/null 2>&1; then ok "already signed in as $(gh api user --jq .login)"
 else
-  todo "A browser will open. Sign in to GitHub and click Authorize."
-  gh auth login --hostname github.com --git-protocol https --web
+  todo "A browser opens and your sign-in code is already copied. Press Return here, then in the browser press Command+V, click Continue, and click Authorize."
+  gh auth login --hostname github.com --git-protocol https --web --clipboard
 fi
 gh auth setup-git
 
@@ -81,3 +84,4 @@ say "Last steps (in the apps, not here)"
 todo "Open Codex, sign in with your ChatGPT account, and open the folder: $DEST"
 todo "When you have a Claude plan: open Claude, sign in, go to the Code tab, and open the same folder."
 todo "In either app, type: good morning"
+if [[ -d /Applications/Codex.app ]]; then open -a Codex; fi
