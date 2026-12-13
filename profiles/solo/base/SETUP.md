@@ -25,7 +25,7 @@ About 20 minutes. {{admin}} can do this with you in person or on a call.
 When it finishes, it says how many checks passed (5 of 5 means you're set).
 
 ## Step 2: open the assistant
-1. Open the **Codex** app and sign in with your ChatGPT account.
+1. Open the **ChatGPT** app, sign in, and switch to **Codex** (Codex now lives inside ChatGPT). Click **New chat**, choose your workspace folder, and pick **Local**, not Cloud.
 2. Open the folder **{{repo}}** in your home folder.
 3. Type: **good morning**
 
