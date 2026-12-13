@@ -1,6 +1,11 @@
 # Cheat sheet
 
-**Open:** the Codex app, then the {{repo}} folder (or the Claude app, Code tab, same folder).
+**Open:** the ChatGPT app, switch to **Codex**, click **New chat**, choose your workspace folder, and pick **Local**. (Or the Claude app, Code tab, same folder.)
+
+**Keep it simple:**
+- Always **Local**. You never need a cloud "environment"; if the app offers to set one up, skip it.
+- **One chat per day.** Start a new chat each morning with "good morning". Old chats can be ignored or archived; nothing important lives in them.
+- Your work is saved in the folder (task list, notes, memory), not in the chat. A new chat picks up where you left off.
 
 | Say this | What happens |
 |---|---|
