@@ -37,13 +37,13 @@ fi
 grep -q 'brew shellenv' "$HOME/.zprofile" 2>/dev/null || echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> "$HOME/.zprofile"
 ok "Homebrew ready"
 
-say "3/6  Apps: Codex, Claude, GitHub command line"
+say "3/6  Apps: ChatGPT (with Codex inside), Claude, GitHub command line"
 brew list gh >/dev/null 2>&1 || brew install gh
 install_app() {  # $1 = Homebrew cask, $2 = app name in /Applications
   if [[ -d "/Applications/$2.app" ]]; then ok "$2 already installed"
   else brew install --cask "$1" && ok "$2 installed"; fi
 }
-install_app codex-app Codex
+install_app chatgpt ChatGPT
 install_app claude Claude
 
 say "4/6  Sign in to GitHub"
@@ -75,13 +75,13 @@ pass=0; total=5
 check() { if eval "$1" >/dev/null 2>&1; then ok "$2"; pass=$((pass+1)); else printf '  MISSING: %s\n' "$2"; fi; }
 check 'command -v git'                 "git works"
 check 'gh auth status'                 "GitHub signed in"
-check '[[ -d /Applications/Codex.app ]]'  "Codex app installed"
+check '[[ -d /Applications/ChatGPT.app ]]'  "ChatGPT app installed"
 check '[[ -d /Applications/Claude.app ]]' "Claude app installed"
 check "[[ -f '$DEST/AGENTS.md' ]]"     "workspace in place"
 printf '\n%s of %s checks passed.\n' "$pass" "$total"
 
 say "Last steps (in the apps, not here)"
-todo "Open Codex, sign in with your ChatGPT account, and open the folder: $DEST"
+todo "In the ChatGPT app: switch to Codex, click New chat, choose the folder $DEST, and pick Local (not Cloud)."
 todo "When you have a Claude plan: open Claude, sign in, go to the Code tab, and open the same folder."
 todo "In either app, type: good morning"
-if [[ -d /Applications/Codex.app ]]; then open -a Codex; fi
+if [[ -d /Applications/ChatGPT.app ]]; then open -a ChatGPT; fi
