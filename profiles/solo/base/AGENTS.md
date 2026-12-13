@@ -23,7 +23,7 @@ This is {{full_name}}'s working repo. Codex and Claude both read this file first
 | `metis-core/` | The shared Metis framework. Read-only here: never edit it. Updates come in with `setup/update-core.sh`. |
 
 ## Starting and ending a session
-- Start: follow `docs/playbooks/start-day.md`.
+- Start: when a session opens with a greeting or a start word ("good morning", "hi", "start my day", "let's go"), run `docs/playbooks/start-day.md` right away and give the brief. Never answer a greeting with a generic "what are we working on?".
 - End: follow `docs/playbooks/wrap-up.md`.
 - First session, or `USER.md` still has `[check this]`: offer `docs/playbooks/interview-me.md`.
 - Before every commit, run `bash scripts/privacy-check.sh`. If it fails, fix what it names before saving.
