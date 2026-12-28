@@ -12,6 +12,10 @@ explicit `tmux kill-session`. Coming back to a live, labelled window beats comin
 to an empty one. Context is durable regardless (the JSONL transcript survives anything).
 
 Transition rules:
+  *    → C  : an explicit close marker (scripts/close-session.py) — the session
+              declared itself DONE; synced, process ended, window closed NOW. This is
+              the sanctioned "explicit kill", so it overrides the never-reap-attached
+              floor, but is still gated by the busy check (never cuts off a live turn).
   A/A2 → B  : IDLE_TTL elapses with no tool call AND no streaming turn → mark PAUSED
   B    → C  : ONLY when REAP_MODE="suspend" (opt-in) — frees the process on deep idle
               but STILL keeps the window (never a bare empty window)
@@ -65,6 +69,11 @@ _DEFAULTS = {
 
 LOG_PATH = Path.home() / ".openclaw" / "logs" / "session-lifecycle.log"
 SUPERVISOR_CONFIG = Path.home() / ".openclaw" / "supervisor.json"
+# Explicit close markers: a session (via scripts/close-session.py) drops a file
+# here to declare itself DONE. This is the affirmative "explicit kill" the pause-
+# don't-kill design reserves as the one way to end a session — so it overrides the
+# never-reap-attached guard, while still honouring the busy gate.
+CLOSE_MARKER_DIR = Path.home() / ".openclaw" / "state" / "session-close"
 
 
 def _load_config() -> dict:
@@ -196,6 +205,22 @@ def _close_tmux_window(tmux_label: str, dry_run: bool) -> None:
         return
     try:
         subprocess.run(cmd, capture_output=True)
+    except Exception:
+        pass
+
+
+def _close_marker_path(sid: str) -> Path:
+    return CLOSE_MARKER_DIR / f"{sid}.json"
+
+
+def _has_close_marker(sid: str) -> bool:
+    """True if this session has an explicit close marker waiting."""
+    return bool(sid) and _close_marker_path(sid).exists()
+
+
+def _clear_close_marker(sid: str) -> None:
+    try:
+        _close_marker_path(sid).unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -334,6 +359,44 @@ def run(dry_run: bool = False, verbose: bool = False) -> None:
 
         # (Window labeling is done once per tick by _label_all_windows() — driven off
         # tmux directly, not this registry loop, which collapses same-cwd sessions.)
+
+        # ── Explicit close: a signed-off session ends NOW, even if attached ──
+        # A close marker (scripts/close-session.py) is an affirmative "this session
+        # is done" from the session itself. It is the one sanctioned way to end a
+        # session, so it overrides the never-reap-attached guard below — but it is
+        # still gated by is_busy() so it can never cut off a turn in flight.
+        if pid and _has_close_marker(sid):
+            if jsonl_path and idle_mod.is_busy(sid, jsonl_path, IDLE_TTL):
+                if verbose:
+                    print(f"  {short}: close requested but BUSY — deferring")
+                continue
+            _log(f"close-marker → C: {short} ({label}) explicit close-out")
+            transitions.append(f"{short}: close → C")
+            cwd = entry.get("cwd") or entry.get("pane_cwd") or ""
+            sync_script = Path(__file__).parent / "sync-session.sh"
+            if cwd and sync_script.exists() and not dry_run:
+                try:
+                    subprocess.run(
+                        ["/bin/bash", str(sync_script), sid, cwd],
+                        capture_output=False, timeout=60,
+                    )
+                except Exception as e:
+                    _log(f"WARN sync failed for {short}: {e}")
+            elif dry_run:
+                print(f"  [dry-run] would sync {short} in {cwd} before close")
+            _kill_process(pid, label, dry_run)
+            # An explicit close DOES remove the window — unlike the pause path, the
+            # user asked for this session to be gone, so a leftover window would be
+            # the bug, not the fix.
+            _close_tmux_window(label, dry_run)
+            if not dry_run:
+                _clear_close_marker(sid)
+            continue
+
+        # A stale marker on an already-dead session: clear it and move on.
+        if not pid and _has_close_marker(sid):
+            if not dry_run:
+                _clear_close_marker(sid)
 
         # An attached session is one the user is actively looking at — never reap it.
         if is_attached and state in ("never-engaged", "A", "A2", "B") and pid:
